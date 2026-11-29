@@ -1,5 +1,5 @@
-import React from 'react';
-import { Play, Pause, StepForward, RotateCcw, Shield, Flame } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Pause, Play, RotateCcw, StepForward, Upload } from 'lucide-react';
 import {
   ACTION_META,
   ActionId,
@@ -28,13 +28,14 @@ interface ColonyViewProps {
   onStepOnce: () => void;
   onResetSim: () => void;
   onSelectBrain: (id: BrainPresetId) => void;
+  onUploadCsv?: (csvText: string, fileName: string) => void;
 }
 
 function MeterRow({
   label,
   value,
   max = 100,
-  unit = '%',
+  valueText,
   barColor,
   statusText,
   ticks,
@@ -42,7 +43,7 @@ function MeterRow({
   label: string;
   value: number;
   max?: number;
-  unit?: string;
+  valueText?: string;
   barColor: string;
   statusText?: string;
   ticks?: { pct: number; label: string; color: string }[];
@@ -51,11 +52,16 @@ function MeterRow({
   return (
     <div className="space-y-1">
       <div className="flex items-baseline justify-between gap-2 text-xs">
-        <span className="text-[#CBD5E1] font-medium">{label}</span>
-        <div className="flex items-baseline gap-2 font-mono tabular-nums">
-          {statusText && <span className="text-[11px] text-[#94A3B8]">{statusText}</span>}
+        <span className="text-[#CBD5E1] font-medium truncate">{label}</span>
+        <div className="flex items-baseline gap-1.5 font-mono tabular-nums shrink-0">
+          {statusText && (
+            <>
+              <span className="text-[11px] text-[#94A3B8]">{statusText}</span>
+              <span aria-hidden="true" className="text-[#475569]">·</span>
+            </>
+          )}
           <span className="text-[#F8FAFC] font-semibold">
-            {unit === '%' ? `${Math.round(value)}%` : `${value.toFixed(1)} ${unit}`}
+            {valueText ?? `${Math.round(value)}%`}
           </span>
         </div>
       </div>
@@ -91,44 +97,66 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
   onStepOnce,
   onResetSim,
   onSelectBrain,
+  onUploadCsv,
 }) => {
+  const [showTraits, setShowTraits] = useState<boolean>(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
   const { stability, minorThreshold, majorThreshold, extremeThreshold } = computeStability(state);
   const stabilityState =
     state.breakType !== 'NONE'
-      ? { label: `СРЫВ · ${state.breakType}`, color: '#EF4444' }
+      ? { label: `Срыв · ${state.breakType}`, color: '#EF4444' }
       : stability < majorThreshold
-        ? { label: 'КРИТ. РИСК', color: '#EF4444' }
+        ? { label: 'Крит. риск', color: '#EF4444' }
         : stability < minorThreshold
-          ? { label: 'РИСК СРЫВА', color: '#F59E0B' }
-          : { label: 'НОРМА', color: '#10B981' };
+          ? { label: 'Риск срыва', color: '#F59E0B' }
+          : { label: 'Норма', color: '#10B981' };
 
   const macroStatus = state.cnsComa
-    ? 'КОМА ЦНС (выход ≥45%)'
+    ? 'Кома ЦНС'
     : state.dailyWill <= 0.5
-      ? 'КРЕДИТ ×2.2'
-      : 'СТАБИЛЕН';
+      ? 'Кредит ×2.2'
+      : 'Стабилен';
 
   const restedMorningCap = computeRestedDailyWillCap(state.habit, config, state.dopamineHabit);
   const morningCapPctOfNorm = Math.round((state.dailyWillCap / Math.max(1, restedMorningCap)) * 100);
-  const moodCeiling = computeMoodCeiling(state.habit, state.dopamineHabit, state.totalPracticeHours, config.goalHours);
+  const moodCeiling = computeMoodCeiling(
+    state.habit,
+    state.dopamineHabit,
+    state.totalPracticeHours,
+    config.goalHours
+  );
   const moodInfo = describeMoodFrom100(state.mood);
 
   const brainOptions: { id: BrainPresetId; label: string }[] = [
+    { id: 'master', label: '206 лет: Мастер' },
+    { id: 'intermediate', label: 'Эпоха 30' },
     { id: 'novice', label: 'Эпоха 1: Нуб' },
-    { id: 'intermediate', label: 'Эпоха 30: Ученик' },
-    { id: 'master', label: '206 лет: Гроссмейстер' },
     ...(hasCustomModel ? [{ id: 'custom' as const, label: 'Твоя PPO' }] : []),
-    { id: 'heroic', label: 'Штурм 4ч (база)' },
+    { id: 'heroic', label: 'Штурм 4ч' },
   ];
 
   const activeActionMeta = ACTION_META[state.lastAction] ?? ACTION_META[ActionId.CLEAN_REST];
 
+  const handleCsvChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !onUploadCsv) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        onUploadCsv(reader.result, file.name);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
+
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-      {/* Left 65% Interactive Stage + Controls + 24h Schedule */}
-      <div className="xl:col-span-8 space-y-4">
-        {/* Brain Epoch Selector & Playback Bar */}
-        <div className="bg-[#131A26] border border-[#232E42] rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      {/* Left 8 Columns: Playback Toolbar + 2D Room + 24h Schedule + Daily Quotas */}
+      <div className="lg:col-span-8 space-y-4">
+        {/* Brain Preset Switcher & Simulation Playback Controls */}
+        <div className="bg-[#131A26] border border-[#232E42] rounded-lg px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1 bg-[#0B0F17] p-1 rounded-md border border-[#1E293B]">
             {brainOptions.map((opt) => (
               <button
@@ -146,11 +174,11 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={onTogglePlay}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
               {isPlaying ? 'Пауза' : 'Старт'}
@@ -162,7 +190,7 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
                   key={s}
                   type="button"
                   onClick={() => onChangeSpeed(s)}
-                  className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded transition-colors cursor-pointer ${
+                  className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     speed === s ? 'bg-[#1E293B] text-[#38BDF8]' : 'text-[#94A3B8] hover:text-white'
                   }`}
                 >
@@ -195,14 +223,27 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
         <ColonyCanvas state={state} goalHours={config.goalHours} activeModelName={activeModelName} />
 
         {/* 24-Hour Schedule Strip (96 x 15-min ticks) */}
-        <div className="bg-[#131A26] border border-[#232E42] rounded-lg p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-semibold text-[#F8FAFC]">Расписание текущих суток (96 слотов × 15 мин)</h2>
+        <section className="bg-[#131A26] border border-[#232E42] rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div className="space-y-0.5">
+              <h2 className="text-sm font-semibold text-[#F8FAFC]">
+                Расписание текущих суток (96 слотов × 15 мин)
+              </h2>
               <p className="text-xs text-[#94A3B8]">
-                Сейчас: {activeActionMeta.labelRu} · Срывов сегодня: <span className="font-mono tabular-nums text-[#E2E8F0]">{state.breaksToday}</span> · Всего срывов: <span className="font-mono tabular-nums text-[#E2E8F0]">{state.totalBreaks}</span>
+                <span>Сейчас: {activeActionMeta.labelRu}</span>
+                <span aria-hidden="true"> · </span>
+                <span>
+                  Срывов сегодня:{' '}
+                  <span className="font-mono tabular-nums text-[#E2E8F0]">{state.breaksToday}</span>
+                </span>
+                <span aria-hidden="true"> · </span>
+                <span>
+                  Всего срывов:{' '}
+                  <span className="font-mono tabular-nums text-[#E2E8F0]">{state.totalBreaks}</span>
+                </span>
               </p>
             </div>
+
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#94A3B8]">
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-xs bg-[#6366F1]" />Сон
@@ -232,7 +273,10 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
           </div>
 
           <div className="space-y-1">
-            <div className="grid grid-cols-96 gap-[1px] h-7 bg-[#0B0F17] p-1 rounded border border-[#1E293B]" style={{ gridTemplateColumns: `repeat(${TICKS_PER_DAY}, minmax(0, 1fr))` }}>
+            <div
+              className="grid gap-[1px] h-7 bg-[#0B0F17] p-1 rounded border border-[#1E293B]"
+              style={{ gridTemplateColumns: `repeat(${TICKS_PER_DAY}, minmax(0, 1fr))` }}
+            >
               {state.todaySchedule.map((act, idx) => {
                 const color = act !== null ? ACTION_META[act].color : '#172030';
                 const isBreakSlot = state.todayBreakFlags[idx];
@@ -265,92 +309,86 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
               <span>24:00</span>
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* Daily Quotas Summary Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <div className="bg-[#131A26] border border-[#232E42] rounded-lg p-3.5">
+        {/* Single-Elevation 4-Column Daily Quotas Strip */}
+        <section className="bg-[#131A26] border border-[#232E42] rounded-lg grid grid-cols-2 sm:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#1E293B]">
+          <div className="p-3.5">
             <div className="text-xs text-[#94A3B8]">Работа сегодня</div>
-            <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+            <div className="mt-1 flex items-baseline gap-1.5 font-mono tabular-nums">
               <span className="text-lg font-bold text-[#10B981]">{state.workTodayHours.toFixed(2)} ч</span>
               <span className="text-xs text-[#64748B]">/ {config.dailyWorkTargetHours.toFixed(1)} ч</span>
             </div>
-            <div className="mt-1 text-[11px] text-[#94A3B8]">
-              Долг тревоги: {Math.round(state.obligationDebt)}%
+            <div className="mt-1 text-[11px] text-[#94A3B8] font-mono tabular-nums">
+              Тревога: {Math.round(state.obligationDebt)}%
             </div>
           </div>
 
-          <div className="bg-[#131A26] border border-[#232E42] rounded-lg p-3.5">
+          <div className="p-3.5">
             <div className="text-xs text-[#94A3B8]">Практика сегодня</div>
-            <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+            <div className="mt-1 flex items-baseline gap-1.5 font-mono tabular-nums">
               <span className="text-lg font-bold text-[#38BDF8]">{state.practiceTodayHours.toFixed(2)} ч</span>
-              <span className="text-xs text-[#64748B]">всего {state.totalPracticeHours.toFixed(0)} ч</span>
+              <span className="text-xs text-[#64748B]">· {state.totalPracticeHours.toFixed(0)} ч</span>
             </div>
-            <div className="mt-1 text-[11px] text-[#94A3B8]">
+            <div className="mt-1 text-[11px] text-[#94A3B8] font-mono tabular-nums">
               Привычка: {Math.round(state.habit * 100)}%
             </div>
           </div>
 
-          <div className="bg-[#131A26] border border-[#232E42] rounded-lg p-3.5">
-            <div className="text-xs text-[#94A3B8]">Быт / еда / магазин</div>
-            <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+          <div className="p-3.5">
+            <div className="text-xs text-[#94A3B8]">Еда и быт</div>
+            <div className="mt-1 flex items-baseline gap-1.5 font-mono tabular-nums">
               <span className="text-lg font-bold text-[#F59E0B]">{state.choresTodayHours.toFixed(2)} ч</span>
               <span className="text-xs text-[#64748B]">/ {config.dailyChoresTargetHours.toFixed(2)} ч</span>
             </div>
-            <div className="mt-1 text-[11px] text-[#94A3B8]">
-              Приёмов пищи: {state.mealsToday} · Сон: {state.sleepLastNightHours.toFixed(1)} ч
+            <div className="mt-1 text-[11px] text-[#94A3B8] font-mono tabular-nums">
+              Приёмов: {state.mealsToday} · Сон: {state.sleepLastNightHours.toFixed(1)} ч
             </div>
           </div>
 
-          <div className="bg-[#131A26] border border-[#232E42] rounded-lg p-3.5">
-            <div className="text-xs text-[#94A3B8]">Стрик и Щиты</div>
-            <div className="mt-1 flex items-baseline gap-3 font-mono tabular-nums">
-              <span className="text-lg font-bold text-[#F8FAFC] inline-flex items-center gap-1">
-                <Flame className="w-4 h-4 text-[#F59E0B]" />
-                {state.streakDays} дн.
-              </span>
-              <span className="text-xs text-[#38BDF8] inline-flex items-center gap-1">
-                <Shield className="w-3.5 h-3.5" />
-                {state.streakShields}/3
-              </span>
+          <div className="p-3.5">
+            <div className="text-xs text-[#94A3B8]">Стрик и щиты</div>
+            <div className="mt-1 flex items-baseline gap-2 font-mono tabular-nums">
+              <span className="text-lg font-bold text-[#F8FAFC]">{state.streakDays} дн.</span>
+              <span className="text-xs text-[#38BDF8]">щиты {state.streakShields}/3</span>
             </div>
-            <div className="mt-1 text-[11px] text-[#94A3B8]">
+            <div className="mt-1 text-[11px] text-[#94A3B8] font-mono tabular-nums">
               Рекорд: {state.bestStreakDays} дн.
             </div>
           </div>
-        </div>
+        </section>
       </div>
 
-      {/* Right 35% Pawn Inspector: Dual Willpower Tanks + Needs + Traits */}
-      <aside className="xl:col-span-4 space-y-4">
+      {/* Right 4 Columns: Dual Willpower Tanks + Clean Russian Meters + Collapsible CSV Profile */}
+      <aside className="lg:col-span-4 space-y-4">
         {/* Dual Willpower Hydraulics */}
-        <section className="bg-[#131A26] border border-[#232E42] rounded-lg p-4 space-y-4">
-          <div className="flex items-baseline justify-between">
-            <h2 className="text-sm font-semibold text-[#F8FAFC]">Гидравлика двух баков воли</h2>
+        <section className="bg-[#131A26] border border-[#232E42] rounded-lg p-4 space-y-3.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 className="text-sm font-semibold text-[#F8FAFC]">Два бака силы воли</h2>
             <span className="text-xs font-mono tabular-nums text-[#94A3B8]">
               Овердрафт: {state.overdraftToday.toFixed(1)}
             </span>
           </div>
 
           <MeterRow
-            label="Мелкий суточный бак"
+            label="Малый суточный бак"
             value={state.dailyWill}
             max={Math.max(10, restedMorningCap)}
-            unit={`/ ${Math.round(state.dailyWillCap)} (норма ${Math.round(restedMorningCap)})`}
+            valueText={`${state.dailyWill.toFixed(1)} / ${Math.round(state.dailyWillCap)}`}
             barColor={state.dailyWill < 4 ? '#EF4444' : state.cnsComa ? '#F97316' : '#F59E0B'}
             statusText={
               state.dailyWill < 4
-                ? 'НА ПАРАХ'
+                ? 'На парах'
                 : morningCapPctOfNorm < 85
-                  ? `ПОТОЛОК УТРА ~${morningCapPctOfNorm}%`
-                  : 'ДОСТУПЕН'
+                  ? `Утро ~${morningCapPctOfNorm}%`
+                  : 'Норма'
             }
             ticks={
               morningCapPctOfNorm < 96
                 ? [
                     {
                       pct: Math.min(99, morningCapPctOfNorm),
-                      label: `Потолок сегодняшнего утра из-за большой воли (${morningCapPctOfNorm}%)`,
+                      label: `Потолок утра из-за большой воли (${morningCapPctOfNorm}% от нормы ${Math.round(restedMorningCap)})`,
                       color: '#38BDF8',
                     },
                   ]
@@ -359,7 +397,7 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
           />
 
           <MeterRow
-            label="Большой месячный резерв ЦНС"
+            label="Большой резерв ЦНС"
             value={state.macroWill}
             max={100}
             barColor={state.cnsComa ? '#EF4444' : state.macroWill < 40 ? '#F59E0B' : '#10B981'}
@@ -369,16 +407,17 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
               { pct: config.comaExitThreshold, label: `Выход ≥${config.comaExitThreshold}%`, color: '#38BDF8' },
             ]}
           />
-          <div className="flex items-center justify-between text-[11px] text-[#94A3B8] font-mono tabular-nums">
-            <span>Кома ЦНС &lt;{config.comaEnterThreshold}%</span>
-            <span>Выход из комы ≥{config.comaExitThreshold}%</span>
+          <div className="flex items-center justify-between text-[11px] text-[#64748B] font-mono tabular-nums">
+            <span>Кома &lt;{config.comaEnterThreshold}%</span>
+            <span>Норма бака: {Math.round(restedMorningCap)} ед.</span>
+            <span>Выход ≥{config.comaExitThreshold}%</span>
           </div>
         </section>
 
-        {/* RimWorld Needs & Mental Stability with Break Ticks */}
+        {/* Biological & Psychological Scales */}
         <section className="bg-[#131A26] border border-[#232E42] rounded-lg p-4 space-y-3.5">
-          <div className="flex items-baseline justify-between">
-            <h2 className="text-sm font-semibold text-[#F8FAFC]">Шкалы пешки и засечки срыва</h2>
+          <div className="flex items-baseline justify-between gap-2">
+            <h2 className="text-sm font-semibold text-[#F8FAFC]">Состояние и привычки</h2>
             <span className="text-xs font-mono font-semibold" style={{ color: stabilityState.color }}>
               {stabilityState.label}
             </span>
@@ -390,119 +429,162 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
             max={100}
             barColor={stabilityState.color}
             ticks={[
-              { pct: extremeThreshold, label: 'Extreme Break (12%)', color: '#DC2626' },
-              { pct: majorThreshold, label: 'Major Break YouTube (25%)', color: '#F97316' },
-              { pct: minorThreshold, label: 'Minor Break (42%)', color: '#FACC15' },
+              { pct: extremeThreshold, label: 'Тяжёлый срыв (12%)', color: '#DC2626' },
+              { pct: majorThreshold, label: 'Срыв в YouTube (25%)', color: '#F97316' },
+              { pct: minorThreshold, label: 'Малый срыв (42%)', color: '#FACC15' },
             ]}
           />
-          <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-[#64748B]">
-            <span>Extreme 12%</span>
-            <span>Major 25%</span>
-            <span>Minor 42%</span>
-            <span>Зелёная зона</span>
-          </div>
 
-          <div className="pt-2 border-t border-[#1E293B] space-y-3">
+          <div className="pt-2.5 border-t border-[#1E293B] space-y-2.5">
             <MeterRow
-              label="Бодрость (Energy)"
+              label="Бодрость"
               value={state.energy}
               barColor="#6366F1"
               statusText={
                 state.sleepCurrentBlockHours > 0
-                  ? `СПИТ ${state.sleepCurrentBlockHours.toFixed(1)} ч`
-                  : `БЕЗ СНА ${state.hoursAwake.toFixed(1)} ч`
+                  ? `Спит ${state.sleepCurrentBlockHours.toFixed(1)} ч`
+                  : `Без сна ${state.hoursAwake.toFixed(1)} ч`
               }
             />
             <MeterRow
-              label="Сытость (Голод)"
+              label="Сытость"
               value={state.satiety}
               max={100}
               barColor={state.satiety <= 20 ? '#EF4444' : state.satiety <= 50 ? '#F59E0B' : '#10B981'}
               statusText={
                 state.digestionEnergyBuffer > 0.5
-                  ? `ПЕРЕВАРИВАНИЕ (+${Math.round(state.digestionEnergyBuffer)} эн.)`
+                  ? `Перевар. +${Math.round(state.digestionEnergyBuffer)}`
                   : state.satiety <= 20
-                    ? 'ГОЛОДЕН'
+                    ? 'Голоден'
                     : state.satiety > 50
-                      ? 'СЫТ (есть нельзя)'
-                      : 'МОЖНО ПОЕСТЬ'
+                      ? 'Сыт (>50%)'
+                      : 'Можно поесть'
               }
               ticks={[
-                { pct: 20, label: 'Голод <20% (штраф к фокусу)', color: '#EF4444' },
+                { pct: 20, label: 'Голод ≤20% (принудительная еда)', color: '#EF4444' },
                 { pct: 50, label: 'Био-порог еды ≤50% (выше есть нельзя)', color: '#F59E0B' },
               ]}
             />
             <MeterRow
-              label="Настроение (Mood · Borg)"
+              label="Настроение"
               value={state.mood}
               max={100}
               barColor={moodInfo.color}
-              statusText={`${moodInfo.labelRu} · ${moodInfo.borg.toFixed(1)}/10`}
+              statusText={`${moodInfo.borg.toFixed(1)}/10`}
               ticks={[
                 { pct: 30, label: 'Злость/грусть <30% (сброс через сон)', color: '#EF4444' },
-                { pct: Math.min(99, Math.round(moodCeiling)), label: `Потолок радости сейчас (${Math.round(moodCeiling)}%)`, color: '#A78BFA' },
+                {
+                  pct: Math.min(99, Math.round(moodCeiling)),
+                  label: `Потолок радости сейчас (${Math.round(moodCeiling)}%)`,
+                  color: '#A78BFA',
+                },
               ]}
             />
+          </div>
+
+          <div className="pt-2.5 border-t border-[#1E293B] space-y-2.5">
             <MeterRow
-              label="Сопротивление (Resistance)"
+              label="Сопротивление"
               value={state.resistance}
               barColor={state.resistance > 65 ? '#EF4444' : '#F59E0B'}
             />
             <MeterRow
-              label="Тяга дофамина (Craving)"
+              label="Тяга к YouTube"
               value={state.craving}
               barColor={state.craving > 60 ? '#EF4444' : '#FB923C'}
             />
             <MeterRow
-              label="Свежесть шара 10с/20с"
-              value={state.pulseFreshness * 100}
-              barColor="#38BDF8"
-              statusText={state.pulseWarmupTicks > 0 ? 'РАЗОГРЕВ −30%' : undefined}
+              label="Привычка практики"
+              value={state.habit * 100}
+              barColor="#10B981"
             />
-            <MeterRow label="Сила привычки практики" value={state.habit * 100} barColor="#10B981" />
             <MeterRow
-              label="Привычка YouTube (зависимость)"
+              label="Зависимость YouTube"
               value={state.dopamineHabit * 100}
               barColor={state.dopamineHabit > 0.45 ? '#EF4444' : state.dopamineHabit > 0.15 ? '#F59E0B' : '#10B981'}
-              statusText={state.dopamineHabit <= 0.15 ? 'СНЯТА' : state.dopamineHabit > 0.5 ? 'ДЕТОКС' : 'СПАД'}
+              statusText={state.dopamineHabit <= 0.15 ? 'Снята' : state.dopamineHabit > 0.5 ? 'Детокс' : 'Спад'}
             />
             <MeterRow
-              label="Выгорание (Burnout)"
+              label="Свежесть 10с/20с"
+              value={state.pulseFreshness * 100}
+              barColor="#38BDF8"
+              statusText={state.pulseWarmupTicks > 0 ? 'Разогрев' : undefined}
+            />
+            <MeterRow
+              label="Выгорание"
               value={state.burnout}
               barColor={state.burnout >= 70 ? '#EF4444' : '#94A3B8'}
             />
           </div>
         </section>
 
-        {/* RimWorld Traits calibrated from real CSV */}
-        <section className="bg-[#131A26] border border-[#232E42] rounded-lg p-4 space-y-2.5">
-          <div className="flex items-baseline justify-between">
-            <h2 className="text-sm font-semibold text-[#F8FAFC]">Черты характера из логов</h2>
-            <span className="text-[11px] text-[#94A3B8] font-mono">{dna.keptRows} записей</span>
-          </div>
-          <ul className="divide-y divide-[#1E293B]">
-            {dna.traits.map((t) => (
-              <li key={t.id} className="py-2 first:pt-0 last:pb-0">
-                <div className="flex items-baseline justify-between gap-2">
-                  <span
-                    className={`text-xs font-semibold ${
-                      t.polarity === 'warning'
-                        ? 'text-[#FCA5A5]'
-                        : t.polarity === 'positive'
-                          ? 'text-[#6EE7B7]'
-                          : 'text-[#CBD5E1]'
-                    }`}
+        {/* Collapsible CSV Traits & Data Import */}
+        <section className="bg-[#131A26] border border-[#232E42] rounded-lg overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowTraits((v) => !v)}
+            className="w-full px-4 py-3 flex items-center justify-between text-left hover:bg-[#172030] transition-colors cursor-pointer"
+          >
+            <div>
+              <h2 className="text-xs font-semibold text-[#F8FAFC]">Биология и черты из CSV</h2>
+              <p className="text-[11px] text-[#94A3B8] font-mono tabular-nums mt-0.5">
+                {dna.keptRows} записей · еда ~{dna.medianMealGapHours.toFixed(1)} ч · сон ~{dna.avgSleepHours.toFixed(1)} ч
+              </p>
+            </div>
+            {showTraits ? (
+              <ChevronUp className="w-4 h-4 text-[#94A3B8] shrink-0" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-[#94A3B8] shrink-0" />
+            )}
+          </button>
+
+          {showTraits && (
+            <div className="px-4 pb-4 pt-2 border-t border-[#1E293B] space-y-3">
+              <ul className="divide-y divide-[#1E293B]">
+                {dna.traits.map((t) => (
+                  <li key={t.id} className="py-2 first:pt-0 last:pb-0">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span
+                        className={`text-xs font-semibold ${
+                          t.polarity === 'warning'
+                            ? 'text-[#FCA5A5]'
+                            : t.polarity === 'positive'
+                              ? 'text-[#6EE7B7]'
+                              : 'text-[#CBD5E1]'
+                        }`}
+                      >
+                        {t.titleRu}
+                      </span>
+                      <span className="text-[10px] font-mono text-[#64748B] shrink-0">
+                        {t.polarity === 'warning' ? 'Риск' : t.polarity === 'positive' ? 'Бонус' : 'Ритм'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#94A3B8] mt-0.5 leading-snug">{t.detailRu}</p>
+                  </li>
+                ))}
+              </ul>
+
+              {onUploadCsv && (
+                <div className="pt-2 border-t border-[#1E293B]">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".csv,text/csv"
+                    onChange={handleCsvChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#2A3B56] text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] transition-colors cursor-pointer"
                   >
-                    {t.titleRu}
-                  </span>
-                  <span className="text-[10px] font-mono text-[#64748B] shrink-0">
-                    {t.polarity === 'warning' ? 'РИСК' : t.polarity === 'positive' ? 'БОНУС' : 'РИТМ'}
-                  </span>
+                    <Upload className="w-3.5 h-3.5" />
+                    Обновить CSV из Simple Time Tracker
+                  </button>
                 </div>
-                <p className="text-xs text-[#94A3B8] mt-0.5 leading-snug">{t.detailRu}</p>
-              </li>
-            ))}
-          </ul>
+              )}
+            </div>
+          )}
         </section>
       </aside>
     </div>

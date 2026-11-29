@@ -1,45 +1,28 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Cpu, Square } from 'lucide-react';
+import { Square } from 'lucide-react';
 import {
   CalibratedDNA,
   DEFAULT_PHYSICS_CONFIG,
   PhysicsConfig,
   SerializedModel,
   SimState,
-  TrainingTelemetryPoint,
 } from './sim/types';
 import { buildFallbackDNA, calibrateFromSttCsv } from './sim/csvParser';
 import { createInitialState, createRng, RngFn, stepEnvironment } from './sim/lifeEnv';
 import { MaskablePPOAgent, selectHeroicBlitzAction, validateSerializedModel } from './rl/ppo';
-import { PRETRAINED_CHECKPOINTS, PRETRAINED_HISTORY } from './rl/pretrainedModels';
+import { PRETRAINED_CHECKPOINTS } from './rl/pretrainedModels';
 import type { WorkerInboundMessage, WorkerOutboundMessage } from './rl/trainer.worker';
 import { BrainPresetId, ColonyView } from './components/ColonyView';
 
-const TrainingLabView = lazy(() =>
-  import('./components/TrainingLabView').then((m) => ({ default: m.TrainingLabView }))
-);
-const DnaCalibrationView = lazy(() =>
-  import('./components/DnaCalibrationView').then((m) => ({ default: m.DnaCalibrationView }))
-);
-const CoPilotView = lazy(() =>
-  import('./components/CoPilotView').then((m) => ({ default: m.CoPilotView }))
-);
 const DailyQuestsView = lazy(() =>
   import('./components/DailyQuestsView').then((m) => ({ default: m.DailyQuestsView }))
 );
-const PhysicsPcView = lazy(() =>
-  import('./components/PhysicsPcView').then((m) => ({ default: m.PhysicsPcView }))
-);
 
-type TabId = 'colony' | 'quests' | 'training' | 'dna' | 'copilot' | 'physics';
+type TabId = 'colony' | 'quests';
 
 const TABS: { id: TabId; label: string }[] = [
   { id: 'colony', label: 'Колония' },
   { id: 'quests', label: 'Дейлики и Тесты' },
-  { id: 'training', label: 'Обучение ИИ' },
-  { id: 'dna', label: 'ДНК логов' },
-  { id: 'copilot', label: 'Штурман' },
-  { id: 'physics', label: 'Физика и ПК' },
 ];
 
 const ATTACHED_CSV_URL = '/assets/aistudio/stt_records_20261129_220715_7e48f6c4.csv';
@@ -78,16 +61,13 @@ export default function App() {
   const [speed, setSpeed] = useState<1 | 10 | 60>(1);
   const simRngRef = useRef<RngFn>(createRng(2026));
 
-  // Web Worker PPO training state
+  // Background Web Worker PPO fine-tuning state (runs seamlessly without switching tabs)
   const workerRef = useRef<Worker | null>(null);
   const [isTraining, setIsTraining] = useState<boolean>(false);
   const [trainProgress, setTrainProgress] = useState<{ completed: number; total: number }>({
     completed: 0,
     total: 0,
   });
-  const [trainingHistory, setTrainingHistory] = useState<TrainingTelemetryPoint[]>(
-    () => PRETRAINED_HISTORY
-  );
   const [workerError, setWorkerError] = useState<string | null>(null);
 
   // Auto-load user's real attached Simple Time Tracker CSV on mount
@@ -112,7 +92,7 @@ export default function App() {
     };
   }, []);
 
-  // Resolve active neural model for Training Lab / Co-Pilot / Physics export
+  // Resolve active neural model for Live Advisor & warm-start fine-tuning
   const activeNeuralModel: SerializedModel = useMemo(() => {
     if (selectedBrain === 'custom' && customModel) return customModel;
     if (selectedBrain === 'novice') return PRETRAINED_CHECKPOINTS.novice;
@@ -225,15 +205,11 @@ export default function App() {
 
       setIsTraining(true);
       setTrainProgress({ completed: 0, total: totalUpdates });
-      if (mode === 'scratch') {
-        setTrainingHistory([]);
-      }
 
       worker.onmessage = (event: MessageEvent<WorkerOutboundMessage>) => {
         const msg = event.data;
         if (msg.type === 'PROGRESS') {
           setTrainProgress({ completed: msg.completedUpdates, total: msg.totalUpdates });
-          setTrainingHistory((prev) => [...prev.slice(-240), msg.point]);
           if (msg.snapshotModel) {
             setCustomModel(msg.snapshotModel);
             setSelectedBrain('custom');
@@ -277,13 +253,6 @@ export default function App() {
     setConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const handleResetConfig = useCallback(() => {
-    setConfig({
-      ...DEFAULT_PHYSICS_CONFIG,
-      dailyChoresTargetHours: dna.dailyChoresHours,
-    });
-  }, [dna.dailyChoresHours]);
-
   const handleUploadCsv = useCallback((csvText: string, fileName: string) => {
     const calibrated = calibrateFromSttCsv(csvText, fileName);
     setDna(calibrated);
@@ -293,7 +262,7 @@ export default function App() {
     }));
   }, []);
 
-  // Persist custom model in localStorage when trained or imported
+  // Persist custom model in localStorage when trained
   useEffect(() => {
     try {
       if (customModel) {
@@ -306,41 +275,22 @@ export default function App() {
     }
   }, [customModel]);
 
-  const handleImportModel = useCallback((model: SerializedModel) => {
-    setCustomModel(model);
-    setSelectedBrain('custom');
-  }, []);
-
-  const handleActivateModel = useCallback((model: SerializedModel) => {
-    if (model === PRETRAINED_CHECKPOINTS.master) {
-      setSelectedBrain('master');
-      setTrainingHistory(PRETRAINED_HISTORY);
-    } else {
-      setCustomModel(model);
-      setSelectedBrain('custom');
-    }
-  }, []);
-
   return (
     <div className="min-h-screen bg-[#0B0F17] text-[#E2E8F0] flex flex-col">
-      {/* 3-Zone Top Bar: Wordmark | 5 Single-Line Tabs | 1 Primary CTA */}
+      {/* Strict 3-Zone Top Bar: 1-Line Brand | 2 Clean Tabs (Колония / Дейлики и Тесты) | 1 Action */}
       <header className="sticky top-0 z-30 h-14 bg-[#0D131E]/95 backdrop-blur border-b border-[#1E293B]">
-        <div className="max-w-[1440px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-4">
-          {/* Left: Brand Wordmark */}
+        <div className="max-w-[1440px] mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+          {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('colony')}
-            className="flex items-center gap-2.5 text-left shrink-0 cursor-pointer"
+            className="text-base font-bold tracking-tight text-[#F8FAFC] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Activity className="w-5 h-5 text-[#38BDF8]" />
-            <div className="leading-tight">
-              <div className="text-sm font-bold tracking-tight text-[#F8FAFC]">Chronos Twin</div>
-              <div className="text-[10px] font-mono text-[#64748B] hidden sm:block">RL LIFE SIMULATOR</div>
-            </div>
+            Chronos Twin
           </button>
 
-          {/* Center: 5 Single-Line Navigation Tabs */}
-          <nav aria-label="Разделы симулятора" className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+          {/* Zone 2: Minimal 2-Tab Navigation */}
+          <nav aria-label="Разделы симулятора" className="flex items-center gap-6 h-full">
             {TABS.map((t) => {
               const active = activeTab === t.id;
               return (
@@ -349,40 +299,37 @@ export default function App() {
                   type="button"
                   onClick={() => setActiveTab(t.id)}
                   aria-current={active ? 'page' : undefined}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    active
-                      ? 'bg-[#172234] text-[#F8FAFC]'
-                      : 'text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#131A26]'
+                  className={`relative h-full inline-flex items-center px-1 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active ? 'text-[#F8FAFC]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                   }`}
                 >
                   {t.label}
+                  {active && (
+                    <span className="absolute bottom-0 left-0 right-0 h-[2px] bg-[#38BDF8] rounded-t" />
+                  )}
                 </button>
               );
             })}
           </nav>
 
-          {/* Right: 1 Primary CTA */}
+          {/* Zone 3: Single Primary Action (Background Warm-Start Fine-Tune / Stop) */}
           <div className="shrink-0">
             {isTraining ? (
               <button
                 type="button"
                 onClick={handleStopTraining}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md bg-[#EF4444] text-white hover:bg-[#DC2626] transition-colors whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-md bg-[#EF4444] text-white hover:bg-[#DC2626] transition-colors whitespace-nowrap shrink-0 cursor-pointer font-mono tabular-nums"
               >
                 <Square className="w-3.5 h-3.5" />
-                Стоп ({trainProgress.completed}/{trainProgress.total})
+                Стоп · {trainProgress.completed}/{trainProgress.total}
               </button>
             ) : (
               <button
                 type="button"
-                onClick={() => {
-                  setActiveTab('training');
-                  handleStartTraining('warm_start', 30);
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors whitespace-nowrap cursor-pointer"
+                onClick={() => handleStartTraining('warm_start', 30)}
+                className="px-4 py-1.5 text-xs font-semibold rounded-md bg-[#172234] border border-[#2A3B56] text-[#E2E8F0] hover:border-[#38BDF8] hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Cpu className="w-3.5 h-3.5" />
-                Обучить ИИ
+                Дообучить ИИ
               </button>
             )}
           </div>
@@ -415,6 +362,7 @@ export default function App() {
             onStepOnce={() => advanceTicks(1)}
             onResetSim={handleResetSim}
             onSelectBrain={handleSelectBrain}
+            onUploadCsv={handleUploadCsv}
           />
         )}
 
@@ -430,53 +378,13 @@ export default function App() {
               activeModel={activeNeuralModel}
               config={config}
               dna={dna}
+              isTraining={isTraining}
+              trainProgress={trainProgress}
               onApplyCalibratedPhysics={handleUpdateConfig}
               onRetrainWithCalibratedPhysics={(patch) => {
                 const nextConfig = { ...config, ...patch };
                 setConfig(nextConfig);
-                setActiveTab('training');
                 handleStartTraining('warm_start', 60, nextConfig);
-              }}
-            />
-          )}
-
-          {activeTab === 'training' && (
-            <TrainingLabView
-              config={config}
-              dna={dna}
-              activeModel={activeNeuralModel}
-              noviceModel={PRETRAINED_CHECKPOINTS.novice}
-              masterModel={PRETRAINED_CHECKPOINTS.master}
-              history={trainingHistory}
-              isTraining={isTraining}
-              trainProgress={trainProgress}
-              onStartTraining={handleStartTraining}
-              onStopTraining={handleStopTraining}
-              onUpdateConfig={handleUpdateConfig}
-              onActivateModel={handleActivateModel}
-            />
-          )}
-
-          {activeTab === 'dna' && (
-            <DnaCalibrationView dna={dna} config={config} onUploadCsv={handleUploadCsv} />
-          )}
-
-          {activeTab === 'copilot' && (
-            <CoPilotView activeModel={activeNeuralModel} config={config} dna={dna} />
-          )}
-
-          {activeTab === 'physics' && (
-            <PhysicsPcView
-              config={config}
-              dna={dna}
-              activeModel={activeNeuralModel}
-              isTraining={isTraining}
-              onUpdateConfig={handleUpdateConfig}
-              onResetConfig={handleResetConfig}
-              onImportModel={handleImportModel}
-              onStartWarmRetrain={() => {
-                setActiveTab('training');
-                handleStartTraining('warm_start', 30);
               }}
             />
           )}

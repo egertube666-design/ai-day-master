@@ -135,9 +135,11 @@
 ### Message 18
 > нет щас он вобоще не ест я конечно понимаю что это эффективно но это не реаллестично я ещё раз повторю чтоб ты по csv сделал и ещё и прогнал тесты логи посмотрелл проверил
 
+---
 
+## Message 19 — Top Navigation Simplification (Keep Only Colony & Daily Quests/Tests) & UX/UI Cleanup
 
+> невероятно много вкладок сверху лишних оставь ну колония а так же дейлики и тесты и всё впринципе останое нахер не надо это токо мешает ообщем ux ui исправь получше сделай
 
-
-
+*(Accompanied by screenshot `image_2aef9642.png` showing the 6-tab top navigation bar and stacked quest cards on `Дейлики и Тесты`.)*
 
