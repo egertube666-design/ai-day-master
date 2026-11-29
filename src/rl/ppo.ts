@@ -524,14 +524,17 @@ export class MaskablePPOAgent {
           : 70 + rng() * 30;
     const lowMoodRoll = rng();
     const initMood = lowMoodRoll < 0.25 ? 10 + rng() * 18 : undefined;
+    const wakeHourBase = (dna.preferredSleepStartHour + dna.avgSleepHours) % 24;
+    const initAwake = rng() * 10.5;
+    const startHour = (wakeHourBase + initAwake + (rng() - 0.5) * 1.2 + 24) % 24;
     let state = createInitialState(config, {
       initialHabit: initHabit,
       initialDopamineHabit: clamp(initDopa, 0, 0.95),
       initialMacroWill: startMacro,
       initialMood: initMood,
-      initialSatiety: 32 + rng() * 52,
-      initialHoursAwake: rng() * 8,
-      startHour: Math.floor(rng() * 6) + 7,
+      initialSatiety: initAwake < 1.2 ? 62 + rng() * 14 : 32 + rng() * 52,
+      initialHoursAwake: initAwake,
+      startHour,
     });
 
     let totalReward = 0;
@@ -591,7 +594,11 @@ export class MaskablePPOAgent {
 
       state = stepRes.state;
       if (stepRes.done) {
-        state = createInitialState(config, { initialHabit: 0.08 });
+        state = createInitialState(config, {
+          initialHabit: 0.08,
+          initialDopamineHabit: dna.initialDopamineHabit,
+          startHour: wakeHourBase,
+        });
       }
     }
 
@@ -820,19 +827,19 @@ export function validateSerializedModel(raw: unknown): { ok: true; model: Serial
 export function selectHeroicBlitzAction(
   state: SimState,
   config: PhysicsConfig,
-  dna?: Pick<CalibratedDNA, 'avgSleepHours' | 'medianAwakeSpanHours'>
+  dna?: Pick<CalibratedDNA, 'avgSleepHours' | 'medianAwakeSpanHours' | 'preferredSleepStartHour'>
 ): ActionId {
   const mask = getActionMask(state, config, dna);
   if (state.breakTicksRemaining > 0) {
     return mask[ActionId.CHEAP_DOPAMINE] ? ActionId.CHEAP_DOPAMINE : ActionId.CLEAN_REST;
   }
-  const hour = Math.floor((state.tickInDay / TICKS_PER_DAY) * 24);
   if (
-    state.energy < 22 ||
-    (state.lastAction === ActionId.SLEEP && state.sleepCurrentBlockHours > 0 && mask[ActionId.SLEEP]) ||
-    (hour >= 1 && hour < 9 && state.energy < 82)
+    mask[ActionId.SLEEP] &&
+    (state.energy < 28 ||
+      (state.lastAction === ActionId.SLEEP && state.sleepCurrentBlockHours > 0) ||
+      state.hoursAwake >= 14.25)
   ) {
-    if (mask[ActionId.SLEEP]) return ActionId.SLEEP;
+    return ActionId.SLEEP;
   }
   // Eat when genuinely hungry (satiety <= 45% and eating is unlocked)
   if (state.satiety <= 45 && mask[ActionId.CHORES]) {

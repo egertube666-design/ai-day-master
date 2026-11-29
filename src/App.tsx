@@ -26,7 +26,21 @@ const TABS: { id: TabId; label: string }[] = [
 ];
 
 const ATTACHED_CSV_URL = '/assets/aistudio/stt_records_20261129_220715_7e48f6c4.csv';
-const CUSTOM_MODEL_STORAGE_KEY = 'chronos-twin-custom-ppo-v5';
+const CUSTOM_MODEL_STORAGE_KEY = 'chronos-twin-custom-ppo-v6';
+
+function buildInitialTwinState(cfg: PhysicsConfig, dnaData: CalibratedDNA): SimState {
+  const wakeHour = (dnaData.preferredSleepStartHour + dnaData.avgSleepHours) % 24;
+  return createInitialState(cfg, {
+    initialHabit: 0.08,
+    initialDopamineHabit: dnaData.initialDopamineHabit,
+    initialMacroWill: 12,
+    startHour: wakeHour,
+    preFillMorningSleep: {
+      bedHour: dnaData.preferredSleepStartHour,
+      sleepHours: dnaData.avgSleepHours,
+    },
+  });
+}
 
 function loadSavedCustomModel(): SerializedModel | null {
   try {
@@ -48,14 +62,9 @@ export default function App() {
   const [customModel, setCustomModel] = useState<SerializedModel | null>(() => loadSavedCustomModel());
   const [selectedBrain, setSelectedBrain] = useState<BrainPresetId>('master');
 
-  // Colony playback state — starts in user's real Nov-29 CNS Coma state (12% macro reserve, ~30% morning tank, 8% practice habit, 88% YouTube habit)
+  // Colony playback state — starts at user's CSV wake-up (~13:00 after 04:00–13:00 sleep) in real Nov-29 CNS Coma state
   const [simState, setSimState] = useState<SimState>(() =>
-    createInitialState(DEFAULT_PHYSICS_CONFIG, {
-      initialHabit: 0.08,
-      initialDopamineHabit: 0.88,
-      initialMacroWill: 12,
-      startHour: 9,
-    })
+    buildInitialTwinState(DEFAULT_PHYSICS_CONFIG, buildFallbackDNA())
   );
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [speed, setSpeed] = useState<1 | 10 | 60>(1);
@@ -153,30 +162,16 @@ export default function App() {
 
   const handleResetSim = useCallback(() => {
     simRngRef.current = createRng(2026);
-    setSimState(
-      createInitialState(config, {
-        initialHabit: 0.08,
-        initialDopamineHabit: dna.initialDopamineHabit,
-        initialMacroWill: 12,
-        startHour: 9,
-      })
-    );
-  }, [config, dna.initialDopamineHabit]);
+    setSimState(buildInitialTwinState(config, dna));
+  }, [config, dna]);
 
   const handleSelectBrain = useCallback(
     (id: BrainPresetId) => {
       setSelectedBrain(id);
       simRngRef.current = createRng(2026);
-      setSimState(
-        createInitialState(config, {
-          initialHabit: 0.08,
-          initialDopamineHabit: dna.initialDopamineHabit,
-          initialMacroWill: 12,
-          startHour: 9,
-        })
-      );
+      setSimState(buildInitialTwinState(config, dna));
     },
-    [config, dna.initialDopamineHabit]
+    [config, dna]
   );
 
   // Clean up Web Worker on unmount
@@ -253,14 +248,20 @@ export default function App() {
     setConfig((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const handleUploadCsv = useCallback((csvText: string, fileName: string) => {
-    const calibrated = calibrateFromSttCsv(csvText, fileName);
-    setDna(calibrated);
-    setConfig((prev) => ({
-      ...prev,
-      dailyChoresTargetHours: calibrated.dailyChoresHours,
-    }));
-  }, []);
+  const handleUploadCsv = useCallback(
+    (csvText: string, fileName: string) => {
+      const calibrated = calibrateFromSttCsv(csvText, fileName);
+      const nextCfg = {
+        ...config,
+        dailyChoresTargetHours: calibrated.dailyChoresHours,
+      };
+      setDna(calibrated);
+      setConfig(nextCfg);
+      simRngRef.current = createRng(2026);
+      setSimState(buildInitialTwinState(nextCfg, calibrated));
+    },
+    [config]
+  );
 
   // Persist custom model in localStorage when trained
   useEffect(() => {

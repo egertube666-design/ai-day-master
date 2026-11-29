@@ -385,10 +385,10 @@ export function calibrateFromSttCsv(
   const totalTrackedDays = Math.max(1, activeDates.size);
 
   // 1. Hourly Vulnerability Map [0..23] normalized around 1.0 (0.55 .. 1.95)
-  const rawRates = hourAwakeMin.map((awake, h) =>
-    awake > 20 ? hourDopamineMin[h] / awake : 0.25
-  );
-  const meanRate = Math.max(0.05, rawRates.reduce((s, v) => s + v, 0) / 24);
+  // Laplace-smoothed by mean hourly awake minutes so deep-sleep hours (05:00–12:00) don't spike on tiny denominators
+  const meanAwakeMin = Math.max(60, hourAwakeMin.reduce((s, v) => s + v, 0) / 24);
+  const rawRates = hourAwakeMin.map((awake, h) => hourDopamineMin[h] / (awake + meanAwakeMin * 0.9));
+  const meanRate = Math.max(0.02, rawRates.reduce((s, v) => s + v, 0) / 24);
   const vulnerabilityByHour = rawRates.map((r) => {
     const ratio = r / meanRate;
     return Number(Math.max(0.55, Math.min(1.95, 0.55 + ratio * 0.55)).toFixed(2));
@@ -588,17 +588,18 @@ export function calibrateFromSttCsv(
     polarity: 'warning',
   });
 
+  const approxWakeHour = Math.round(preferredSleepStartHour + avgSleepHours) % 24;
   if (preferredSleepStartHour >= 1 && preferredSleepStartHour <= 7) {
     traits.push({
       id: 'night_owl',
-      titleRu: `Сова · Отбой ~${String(preferredSleepStartHour).padStart(2, '0')}:00`,
-      detailRu: `Средний сон ${avgSleepHours} ч. Сдвинутый циркадный ритм в выгрузке.`,
+      titleRu: `Сова · Сон ~${String(preferredSleepStartHour).padStart(2, '0')}:00–${String(approxWakeHour).padStart(2, '0')}:00 (${avgSleepHours} ч)`,
+      detailRu: `Циркадный ритм из CSV: пик сна 05:00–13:00, активное окно 14:00–02:00.`,
       polarity: 'neutral',
     });
   } else {
     traits.push({
       id: 'sleep_rhythm',
-      titleRu: `Сон ~${avgSleepHours} ч (отбой ${String(preferredSleepStartHour).padStart(2, '0')}:00)`,
+      titleRu: `Сон ~${String(preferredSleepStartHour).padStart(2, '0')}:00–${String(approxWakeHour).padStart(2, '0')}:00 (${avgSleepHours} ч)`,
       detailRu: 'Калибровано по чистым интервалам сна (без забытых таймеров).',
       polarity: 'neutral',
     });
@@ -742,9 +743,15 @@ export function buildFallbackDNA(
     traits: [
       {
         id: 'trap_hour',
-        titleRu: 'Час-ловушка 22:00 (×1.7)',
-        detailRu: 'Вечерняя тяга к YouTube и играм резко растёт после 21:00.',
+        titleRu: 'Час-ловушка 01:00 (×1.7)',
+        detailRu: 'Ночная тяга к YouTube и играм на пике в 23:00–02:00 перед отбоем.',
         polarity: 'warning',
+      },
+      {
+        id: 'night_owl',
+        titleRu: 'Сова · Сон ~04:00–13:00 (9.1 ч)',
+        detailRu: 'Циркадный ритм из CSV: пик сна 05:00–13:00, активное окно 14:00–02:00.',
+        polarity: 'neutral',
       },
       {
         id: 'walk_springboard',

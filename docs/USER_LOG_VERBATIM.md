@@ -143,3 +143,17 @@
 
 *(Accompanied by screenshot `image_2aef9642.png` showing the 6-tab top navigation bar and stacked quest cards on `Дейлики и Тесты`.)*
 
+---
+
+## Message 20 — Deep CSV Re-Analysis, Sleep Schedule Fidelity & Multi-Day Simulation Log Audits
+
+> идиещё тесты логов проведи тидпт всякое такое вообщем то чтоб точно сон соответствовал моему графику и всё такое csv проанализруй ещё раз итдитп вдруг что уоустилл
+
+---
+
+## Message 21 — Daily Quests UX Overhaul: Exact Wake-Up Time Input & Realistic Daily Calibration Hour Budget (~5h Instead of 5 Full Quests)
+
+> ну и вкладкуй дейликиов иди пофикси ти по на удобноство и от странностей итдитп типо Во сколько встал сегодня?
+> типо почему только заготовки ты прикалываешся или что ну типо я забить время должен итдитп
+> 
+> и просчитай ты 5 дейликов хочешь типо по скольку они часов ты уверен что типо ну я смогу выполлнить 5 типо может 5 часов дейликов ? так умнее былло бы ну или там я хз вообщеем то

@@ -4,10 +4,14 @@ import {
   borgToPct,
   calibratePhysicsFromCheckins,
   computeDailyQuestsProgress,
+  computeHoursAwakeFromWakeTime,
   DAILY_CALIBRATION_QUESTS,
+  DAILY_CALIBRATION_TARGET_CHECKINS,
+  DAILY_CALIBRATION_TARGET_HOURS,
   describeMoodFrom100,
   isValidBorgScore,
   isValidSafeId,
+  parseWakeTimeHm,
   validateCheckinPayload,
   validateSessionPayload,
 } from './experiments';
@@ -29,6 +33,34 @@ test('Borg CR10 / 0-10 NRS validates 0.5 steps and maps cleanly to 0..100', () =
   assert.equal(describeMoodFrom100(12).labelRu, 'ЗЛОСТЬ / ГРУСТЬ');
   assert.equal(describeMoodFrom100(40).labelRu, 'ГРУСТНО-НЕЙТР.');
   assert.equal(describeMoodFrom100(95).labelRu, 'ЭКСТАЗ');
+});
+
+test('Exact HH:MM wake-up time parser and cross-midnight hoursAwake calculation', () => {
+  assert.equal(parseWakeTimeHm('13:30'), 13.5);
+  assert.equal(parseWakeTimeHm('04:15'), 4.25);
+  assert.equal(parseWakeTimeHm('25:00'), null);
+  assert.equal(parseWakeTimeHm('12:60'), null);
+  assert.equal(parseWakeTimeHm('abc'), null);
+
+  // Same-day wake: woke at 13:15, now 17:45 -> 4.5h awake
+  const afternoon = new Date(2026, 10, 29, 17, 45, 0);
+  assert.equal(computeHoursAwakeFromWakeTime('13:15', afternoon), 4.5);
+
+  // Night-owl cross-midnight: woke at 13:20, now 02:50 AM -> 13.5h awake
+  const lateNight = new Date(2026, 10, 30, 2, 50, 0);
+  assert.equal(computeHoursAwakeFromWakeTime('13:20', lateNight), 13.5);
+});
+
+test('Every calibration protocol has exact 15-min slot math and 5.0h daily ceiling', () => {
+  assert.equal(DAILY_CALIBRATION_TARGET_HOURS, 5.0);
+  assert.equal(DAILY_CALIBRATION_TARGET_CHECKINS, 20);
+  for (const q of DAILY_CALIBRATION_QUESTS) {
+    assert.equal(
+      q.targetCheckins,
+      q.durationHours * 4,
+      `Quest ${q.code} must have targetCheckins === durationHours * 4`
+    );
+  }
 });
 
 test('Safe ID and session/checkin payload validators block path traversal and malformed scores', () => {
@@ -116,7 +148,7 @@ test('Safe ID and session/checkin payload validators block path traversal and ma
   assert.equal(badBorg.ok, false);
 });
 
-test('Daily quest progress awards XP only for completed quests on today dateKey', () => {
+test('Daily quest progress tracks calibrated hours against 5.0h budget and awards check-in + completion XP', () => {
   const progress = computeDailyQuestsProgress(
     [
       {
@@ -124,16 +156,27 @@ test('Daily quest progress awards XP only for completed quests on today dateKey'
         questId: 'quest_coma_recovery',
         title: 'Coma',
         startedAt: '2026-11-29T10:00:00Z',
-        updatedAt: '2026-11-29T12:00:00Z',
+        updatedAt: '2026-11-29T13:00:00Z',
         status: 'completed',
-        targetCheckins: 10,
-        checkinCount: 10,
+        targetCheckins: 12,
+        checkinCount: 12,
+        dateKey: '2026-11-29',
+      },
+      {
+        id: 'sess_1b',
+        questId: 'quest_zero_stimulus_2h',
+        title: 'Zero partial',
+        startedAt: '2026-11-29T15:00:00Z',
+        updatedAt: '2026-11-29T15:30:00Z',
+        status: 'active',
+        targetCheckins: 8,
+        checkinCount: 2,
         dateKey: '2026-11-29',
       },
       {
         id: 'sess_2',
         questId: 'quest_zero_stimulus_2h',
-        title: 'Zero stim',
+        title: 'Zero stim yesterday',
         startedAt: '2026-11-28T10:00:00Z',
         updatedAt: '2026-11-28T12:00:00Z',
         status: 'completed',
@@ -145,7 +188,11 @@ test('Daily quest progress awards XP only for completed quests on today dateKey'
     '2026-11-29'
   );
   assert.deepEqual(progress.completedQuestIdsToday, ['quest_coma_recovery']);
-  assert.equal(progress.totalXpToday, 120);
+  assert.equal(progress.checkinsTodayCount, 14);
+  assert.equal(progress.calibratedHoursToday, 3.5);
+  assert.equal(progress.dailyTargetHours, 5.0);
+  // 14 check-ins * 10 XP + 150 XP bonus for D-01 = 290 XP
+  assert.equal(progress.totalXpToday, 290);
 });
 
 test('Closed-loop calibratePhysicsFromCheckins derives real willpower cap and first-chip spike from 15-min pairs', () => {

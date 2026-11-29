@@ -21,13 +21,17 @@ import {
   SerializedModel,
 } from '../sim/types';
 import {
-  BORG_QUICK_VALUES,
   BURN_INTENSITY_ANCHORS,
   BorgAnchor,
+  DAILY_CALIBRATION_MIN_HOURS,
   DAILY_CALIBRATION_QUESTS,
+  DAILY_CALIBRATION_TARGET_CHECKINS,
+  DAILY_CALIBRATION_TARGET_HOURS,
   DAILY_WILL_ANCHORS,
   DailyCalibrationQuest,
+  borgToPct,
   calibratePhysicsFromCheckins,
+  computeHoursAwakeFromWakeTime,
   describeAnchor,
   describeMoodFrom100,
   ENERGY_ANCHORS,
@@ -35,8 +39,8 @@ import {
   ExperimentSession,
   ExperimentsSummaryResponse,
   MOOD_BORG_ANCHORS,
+  parseWakeTimeHm,
   STRESS_ANCHORS,
-  borgToPct,
 } from '../sim/experiments';
 import {
   computeDailyWillCap,
@@ -58,8 +62,9 @@ interface DailyQuestsViewProps {
 }
 
 const FIFTEEN_MIN_SEC = 15 * 60;
-const WAKE_HOUR_STORAGE_KEY = 'chronos-twin-wake-hour-v1';
-const QUICK_WAKE_HOURS = [7, 8, 9, 10, 11, 12, 13, 14] as const;
+const WAKE_TIME_STORAGE_KEY = 'chronos-twin-wake-time-v3';
+
+type QuickHungerState = 'fed' | 'hungry' | 'starving';
 
 interface GhostMark {
   label: string;
@@ -83,22 +88,27 @@ function formatShortTime(iso: string): string {
   }
 }
 
-function loadSavedWakeHour(): number {
+function defaultWakeTimeFromDna(dna: CalibratedDNA): string {
+  const wakeFloat = ((dna.preferredSleepStartHour + dna.avgSleepHours) % 24 + 24) % 24;
+  const h = Math.floor(wakeFloat);
+  const m = Math.round(((wakeFloat - h) * 60) / 5) * 5;
+  const hh = (h + (m >= 60 ? 1 : 0)) % 24;
+  const mm = m >= 60 ? 0 : m;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function loadSavedWakeTime(fallbackHm: string): string {
   try {
-    const raw = window.localStorage.getItem(WAKE_HOUR_STORAGE_KEY);
-    if (!raw) return 10;
-    const n = Number(raw);
-    return Number.isFinite(n) && n >= 0 && n <= 23 ? n : 10;
+    const raw = window.localStorage.getItem(WAKE_TIME_STORAGE_KEY);
+    if (raw && parseWakeTimeHm(raw) !== null) return raw;
+    return fallbackHm;
   } catch {
-    return 10;
+    return fallbackHm;
   }
 }
 
-function computeHoursAwakeFromClock(wakeHour: number): number {
-  const now = new Date();
-  const nowHours = now.getHours() + now.getMinutes() / 60;
-  const diff = (nowHours - wakeHour + 24) % 24;
-  return Math.max(0, Math.min(22, Math.round(diff * 2) / 2));
+function formatNowHm(now: Date = new Date()): string {
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 }
 
 export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
@@ -124,9 +134,14 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   const [secondsLeft, setSecondsLeft] = useState<number>(FIFTEEN_MIN_SEC);
   const [timerRunning, setTimerRunning] = useState<boolean>(false);
 
-  // Wake time (set once per day -> auto-computes hours awake)
-  const [wakeHour, setWakeHour] = useState<number>(() => loadSavedWakeHour());
+  // Exact HH:MM wake-up time + live minute clock refresh
+  const defaultHm = useMemo(() => defaultWakeTimeFromDna(dna), [dna]);
+  const [wakeTimeHm, setWakeTimeHm] = useState<string>(() => loadSavedWakeTime(defaultHm));
   const [manualHoursAwake, setManualHoursAwake] = useState<number | null>(null);
+  const [clockTick, setClockTick] = useState<number>(() => Date.now());
+
+  // Quick meal / hunger indicator so Live Advisor knows whether eating is allowed (<=50% satiety)
+  const [hungerLevel, setHungerLevel] = useState<QuickHungerState>('fed');
 
   // Core 4 human-friendly Borg CR10 sliders (0–10, 0.5 increments)
   const [actualActionId, setActualActionId] = useState<ActionId>(ActionId.CLEAN_REST);
@@ -145,9 +160,18 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   const [practiceDoneTodayHours, setPracticeDoneTodayHours] = useState<number>(0);
   const [note, setNote] = useState<string>('');
 
+  // Keep hoursAwake accurate automatically as real minutes pass
+  useEffect(() => {
+    const id = window.setInterval(() => setClockTick(Date.now()), 60_000);
+    return () => window.clearInterval(id);
+  }, []);
+
   const hoursAwake = useMemo(
-    () => (manualHoursAwake !== null ? manualHoursAwake : computeHoursAwakeFromClock(wakeHour)),
-    [manualHoursAwake, wakeHour]
+    () =>
+      manualHoursAwake !== null
+        ? manualHoursAwake
+        : computeHoursAwakeFromWakeTime(wakeTimeHm, new Date(clockTick)),
+    [manualHoursAwake, wakeTimeHm, clockTick]
   );
 
   const resistanceBorg = customResistanceBorg !== null ? customResistanceBorg : burnIntensityBorg;
@@ -156,19 +180,63 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       ? customCravingBorg
       : Math.min(10, Math.round((burnIntensityBorg * 0.85 + 1.0) * 2) / 2);
 
-  const handleSelectWakeHour = (h: number) => {
-    setWakeHour(h);
+  const handleChangeWakeTime = (nextHm: string) => {
+    setWakeTimeHm(nextHm);
     setManualHoursAwake(null);
-    try {
-      window.localStorage.setItem(WAKE_HOUR_STORAGE_KEY, String(h));
-    } catch {
-      // Ignore storage errors
+    const parsed = parseWakeTimeHm(nextHm);
+    if (parsed !== null) {
+      const h = Math.floor(parsed);
+      const m = Math.round((parsed - h) * 60) % 60;
+      const canonical = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+      try {
+        window.localStorage.setItem(WAKE_TIME_STORAGE_KEY, canonical);
+      } catch {
+        // Ignore storage errors
+      }
     }
+  };
+
+  const handleWakeInputRawChange = (raw: string) => {
+    const cleaned = raw.replace(/[^\d:]/g, '');
+    if (/^\d{4}$/.test(cleaned)) {
+      handleChangeWakeTime(`${cleaned.slice(0, 2)}:${cleaned.slice(2, 4)}`);
+      return;
+    }
+    handleChangeWakeTime(cleaned.slice(0, 5));
+  };
+
+  const handleWakeInputBlur = () => {
+    const parsed = parseWakeTimeHm(wakeTimeHm);
+    if (parsed !== null) {
+      const h = Math.floor(parsed);
+      const m = Math.round((parsed - h) * 60) % 60;
+      handleChangeWakeTime(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
+    } else {
+      handleChangeWakeTime(defaultWakeTimeFromDna(dna));
+    }
+  };
+
+  const stepWakeTimeMinutes = (deltaMinutes: number) => {
+    const parsed = parseWakeTimeHm(wakeTimeHm);
+    const baseMin = parsed !== null ? Math.round(parsed * 60) : 13 * 60;
+    const nextMin = ((baseMin + deltaMinutes) % 1440 + 1440) % 1440;
+    const h = Math.floor(nextMin / 60);
+    const m = nextMin % 60;
+    handleChangeWakeTime(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`);
   };
 
   const selectedQuest: DailyCalibrationQuest = useMemo(
     () => DAILY_CALIBRATION_QUESTS.find((q) => q.id === selectedQuestId) ?? DAILY_CALIBRATION_QUESTS[0],
     [selectedQuestId]
+  );
+
+  const coreQuests = useMemo(
+    () => DAILY_CALIBRATION_QUESTS.filter((q) => !q.isSituationalFallback),
+    []
+  );
+  const fallbackQuests = useMemo(
+    () => DAILY_CALIBRATION_QUESTS.filter((q) => q.isSituationalFallback),
+    []
   );
 
   const loadSummary = useCallback(async () => {
@@ -226,9 +294,10 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   // Live 206-Year Grandmaster PPO Advisor + 2-hour lookahead
   const agent = useMemo(() => MaskablePPOAgent.fromSerializedModel(activeModel), [activeModel]);
   const liveAdvisor = useMemo(() => {
-    const idealAwakeSpan = Math.max(13, 24 - dna.avgSleepHours);
-    const virtualHour =
-      ((Math.round(dna.preferredSleepStartHour - idealAwakeSpan + hoursAwake) % 24) + 24) % 24;
+    const parsedWake = parseWakeTimeHm(wakeTimeHm);
+    const baseWakeHours = parsedWake !== null ? parsedWake : (dna.preferredSleepStartHour + dna.avgSleepHours) % 24;
+    const virtualHour = ((baseWakeHours + hoursAwake) % 24 + 24) % 24;
+    const satietyPct = hungerLevel === 'fed' ? 76 : hungerLevel === 'hungry' ? 42 : 20;
 
     const estMacro = macroWillKnown ? borgToPct(macroWillBorg) : 12;
     const st = createInitialState(config, {
@@ -236,6 +305,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       initialDopamineHabit: dna.initialDopamineHabit,
       initialMacroWill: estMacro,
       initialMood: borgToPct(moodBorg),
+      initialSatiety: satietyPct,
       initialHoursAwake: hoursAwake,
       startHour: virtualHour,
     });
@@ -244,7 +314,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     st.dailyWillCap = computeDailyWillCap(
       st.habit,
       st.cnsComa,
-      8.0,
+      dna.avgSleepHours,
       st.burnout,
       config,
       st.dopamineHabit,
@@ -255,6 +325,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     st.resistance = borgToPct(resistanceBorg);
     st.craving = borgToPct(cravingBorg);
     st.mood = borgToPct(moodBorg);
+    st.satiety = satietyPct;
     st.workTodayHours = workDoneTodayHours;
     st.practiceTodayHours = practiceDoneTodayHours;
     st.lastAction = actualActionId;
@@ -271,22 +342,27 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       .filter((x) => x.allowed)
       .sort((a, b) => b.prob - a.prob);
 
-    if (energyPct <= 45 && hoursAwake >= 14.5) {
+    if (hungerLevel === 'starving') {
+      stateLabel = 'Сильный голод · пора поесть';
+      rationaleRu = `Голод просаживает фокус и провоцирует срывы — поешь спокойно (15–30 мин), через полчаса пищеварение вернёт бодрость.`;
+    } else if (energyPct <= 45 && hoursAwake >= 14.0) {
       recommendedAction = ActionId.SLEEP;
-      stateLabel = `Давление сна · ${hoursAwake} ч без сна`;
-      rationaleRu = `Бодрость ${energyPct}%, и ты без сна уже ${hoursAwake} ч — давление сна на пике. Иди на монолитный сон, иначе завтра утренний бак воли урежется вдвое.`;
+      stateLabel = `Давление сна · ${hoursAwake.toFixed(1)} ч без сна`;
+      rationaleRu = `Бодрость ${energyPct}%, и ты без сна уже ${hoursAwake.toFixed(1)} ч — давление сна на пике. Иди на монолитный сон (~${dna.avgSleepHours} ч), чтобы утром перезарядить малый бак воли.`;
     } else if (energyPct <= 45 && hoursAwake < 11) {
       if (recommendedAction === ActionId.SLEEP) {
         recommendedAction = ActionId.CLEAN_REST;
       }
-      stateLabel = `Перегрев ПФК · ${hoursAwake} ч без сна`;
-      rationaleRu = `Бодрость ${energyPct}%, но ты без сна всего ${hoursAwake} ч — это перегрев префронталки, а не ночная сонливость. Сон сейчас собьёт режим: лучше 15 мин чистого отдыха без YouTube.`;
+      stateLabel = `Перегрев ПФК · ${hoursAwake.toFixed(1)} ч без сна`;
+      rationaleRu = `Бодрость ${energyPct}%, но ты без сна всего ${hoursAwake.toFixed(1)} ч — это перегрев префронталки, а не ночная сонливость. Сон сейчас собьёт режим: лучше 15 мин чистого отдыха без YouTube.`;
     } else if (borgToPct(moodBorg) < 30) {
-      rationaleRu = `Острая грусть или злость (${moodBorg.toFixed(1)}/10) — практика сейчас жжёт волю в ×1.7 раза быстрее. Оптимальный ход: сбросить состояние через сон или тихий отдых.`;
+      rationaleRu = `Острая грусть или злость (${moodBorg.toFixed(1)}/10) — практика сейчас жжёт волю в ×1.7 раза быстрее. Оптимальный ход: сбросить состояние через тихий отдых или сон.`;
     } else if (burnIntensityBorg >= 7.0) {
       rationaleRu = `Жжение бака ${burnIntensityBorg.toFixed(1)}/10 — высокий риск срыва в YouTube и овердрафта ×2.2. Сними перегрев сейчас, чтобы спасти большой резерв ЦНС.`;
     } else if (st.cnsComa && workDoneTodayHours < config.dailyWorkTargetHours - 0.1) {
       rationaleRu = `Режим выхода из комы ЦНС (малый бак ~${Math.round((st.dailyWillCap / Math.max(1, restedCap)) * 100)}% от нормы): закрывай ровно ${config.dailyWorkTargetHours} ч работы без штурмов, остальное время восстанавливайся.`;
+    } else if (recommendedAction === ActionId.CHORES || recommendedAction === ActionId.PULSE_CHORES) {
+      rationaleRu = `Сытость ≤ 50% — самое время закрыть приём пищи (30 мин), чтобы не провалиться по энергии на вечернем слоте.`;
     } else if (recommendedAction === ActionId.CHEAP_DOPAMINE) {
       rationaleRu = `Тяга на пределе — короткий контролируемый слот 15 мин выгоднее, чем многочасовой неконтролируемый загул.`;
     } else if (recommendedAction === ActionId.PRACTICE_DEEP || recommendedAction === ActionId.PULSE_WORK) {
@@ -318,7 +394,9 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     agent,
     config,
     dna,
+    wakeTimeHm,
     hoursAwake,
+    hungerLevel,
     energyBorg,
     dailyWillBorg,
     burnIntensityBorg,
@@ -331,6 +409,13 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     practiceDoneTodayHours,
     actualActionId,
   ]);
+
+  const handleAcceptAdvisorMove = () => {
+    setActualActionId(liveAdvisor.actionId);
+    setSecondsLeft(FIFTEEN_MIN_SEC);
+    setTimerRunning(true);
+    setSaveFeedback(`Запущен слот 15:00 — «${liveAdvisor.meta.labelRu}». Через 15 мин отметь ощущения ниже.`);
+  };
 
   const handleSelectQuestRow = (quest: DailyCalibrationQuest) => {
     setSelectedQuestId(quest.id);
@@ -350,6 +435,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       setActiveSession(existing);
       setSecondsLeft(FIFTEEN_MIN_SEC);
       setTimerRunning(true);
+      setSaveFeedback(`Продолжаем «${quest.code}» (${existing.checkinCount}/${existing.targetCheckins} замеров) · таймер 15:00 запущен.`);
       return;
     }
 
@@ -371,7 +457,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       setActiveSession(data.session);
       setSecondsLeft(FIFTEEN_MIN_SEC);
       setTimerRunning(true);
-      setSaveFeedback(`Сессия активна (${data.file})`);
+      setSaveFeedback(`Сессия «${quest.code}» начата · таймер 15:00 запущен.`);
       await loadSummary();
     } catch (e) {
       setApiError(e instanceof Error ? e.message : 'Ошибка создания сессии.');
@@ -387,19 +473,27 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     try {
       let sessionToUse = activeSession;
       if (!sessionToUse || sessionToUse.questId !== selectedQuest.id) {
-        const sessRes = await fetch('/api/experiments/session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            questId: selectedQuest.id,
-            title: selectedQuest.titleRu,
-            targetCheckins: selectedQuest.targetCheckins,
-          }),
-        });
-        if (!sessRes.ok) throw new Error('Не удалось создать сессию эксперимента.');
-        const created = (await sessRes.json()) as { session: ExperimentSession };
-        sessionToUse = created.session;
-        setActiveSession(sessionToUse);
+        const existingToday = summary?.sessions.find(
+          (s) => s.questId === selectedQuest.id && s.dateKey === summary.todayDateKey && s.status === 'active'
+        );
+        if (existingToday) {
+          sessionToUse = existingToday;
+          setActiveSession(existingToday);
+        } else {
+          const sessRes = await fetch('/api/experiments/session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              questId: selectedQuest.id,
+              title: selectedQuest.titleRu,
+              targetCheckins: selectedQuest.targetCheckins,
+            }),
+          });
+          if (!sessRes.ok) throw new Error('Не удалось создать сессию эксперимента.');
+          const created = (await sessRes.json()) as { session: ExperimentSession };
+          sessionToUse = created.session;
+          setActiveSession(sessionToUse);
+        }
       }
 
       const elapsedMinutes = Math.max(
@@ -445,11 +539,13 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         setWorkDoneTodayHours((w) => Math.min(12, Number((w + 0.25).toFixed(2))));
       } else if (actualActionId === ActionId.PRACTICE_DEEP || actualActionId === ActionId.PULSE_WORK) {
         setPracticeDoneTodayHours((p) => Math.min(12, Number((p + 0.25).toFixed(2))));
+      } else if (actualActionId === ActionId.CHORES || actualActionId === ActionId.PULSE_CHORES) {
+        setHungerLevel('fed');
       }
       setNote('');
       setSecondsLeft(FIFTEEN_MIN_SEC);
       setSaveFeedback(
-        `Чек-ин #${saved.session.checkinCount} сохранён (${formatShortTime(saved.checkin.timestamp)})`
+        `Чек-ин #${saved.session.checkinCount}/${saved.session.targetCheckins} сохранён (+15 мин в дневной бюджет, ${formatShortTime(saved.checkin.timestamp)})`
       );
       await loadSummary();
     } catch (err) {
@@ -481,6 +577,11 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     [summary?.completedQuestIdsToday]
   );
 
+  const calibratedHoursToday = summary?.calibratedHoursToday ?? 0;
+  const checkinsTodayCount = summary?.checkinsTodayCount ?? 0;
+  const budgetPct = Math.min(100, Math.round((calibratedHoursToday / DAILY_CALIBRATION_TARGET_HOURS) * 100));
+  const awakeSpanFromCsv = Number(Math.max(12, 24 - dna.avgSleepHours).toFixed(1));
+
   const chartPoints = useMemo(() => {
     const list = summary?.recentCheckins ?? [];
     return [...list].slice(0, 20).reverse();
@@ -498,46 +599,165 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
 
   const moodInfo = describeMoodFrom100(borgToPct(moodBorg));
 
+  const renderQuestCard = (q: DailyCalibrationQuest) => {
+    const isSelected = q.id === selectedQuest.id;
+    const isDoneToday = completedTodaySet.has(q.id);
+    const activeForQuest = summary?.sessions.find(
+      (s) => s.questId === q.id && s.dateKey === summary.todayDateKey
+    );
+    const progressCount = activeForQuest?.checkinCount ?? 0;
+
+    return (
+      <div
+        key={q.id}
+        className={`transition-colors ${isSelected ? 'bg-[#172234]' : 'hover:bg-[#151D2B]'}`}
+      >
+        <button
+          type="button"
+          onClick={() => handleSelectQuestRow(q)}
+          className="w-full text-left px-4 py-3 space-y-1 cursor-pointer"
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#94A3B8]">
+            <div className="flex items-center gap-1.5 truncate">
+              <span className={isSelected ? 'text-[#38BDF8] font-semibold' : 'text-[#CBD5E1]'}>
+                {q.code}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{q.durationHours.toFixed(1)} ч</span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={
+                  q.isSituationalFallback
+                    ? 'text-[#FBBF24]'
+                    : q.safeInComa
+                      ? 'text-[#6EE7B7]'
+                      : 'text-[#FCA5A5]'
+                }
+              >
+                {q.roleBadgeRu.toLowerCase()}
+              </span>
+            </div>
+            <span className="shrink-0 text-[#E2E8F0]">
+              {progressCount}/{q.targetCheckins}
+            </span>
+          </div>
+
+          <div className="text-xs font-semibold text-[#F8FAFC] flex items-center gap-1.5 leading-snug">
+            {isDoneToday && <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0" />}
+            <span>{q.titleRu}</span>
+          </div>
+        </button>
+
+        {isSelected && (
+          <div className="px-4 pb-3.5 pt-1 space-y-2.5 border-t border-[#1E293B]/70">
+            <p className="text-xs text-[#94A3B8] leading-snug">{q.calibratesWhatRu}.</p>
+            <ul className="text-[11px] text-[#CBD5E1] space-y-1 list-disc list-inside leading-snug">
+              {q.protocolStepsRu.map((step, idx) => (
+                <li key={idx}>{step}</li>
+              ))}
+            </ul>
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <span className="text-[11px] font-mono tabular-nums text-[#F59E0B]">
+                Бонус модуля +{q.xpReward} XP
+              </span>
+              <button
+                type="button"
+                onClick={() => handleStartQuest(q)}
+                className="px-3.5 py-1.5 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {activeForQuest ? 'Продолжить модуль' : 'Запустить модуль'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-4">
-      {/* Compact Single-Row Status Strip */}
-      <div className="bg-[#131A26] border border-[#232E42] rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#94A3B8]">
-          <span className="font-semibold text-[#F8FAFC]">Дейлики и 15-мин калибровка</span>
-          <span aria-hidden="true">·</span>
-          <span>
-            Выполнено сегодня:{' '}
-            <strong className="font-mono tabular-nums text-[#10B981]">
-              {summary?.completedQuestIdsToday.length ?? 0}/{DAILY_CALIBRATION_QUESTS.length}
-            </strong>
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            Опыт:{' '}
-            <strong className="font-mono tabular-nums text-[#F59E0B]">
-              +{summary?.totalXpToday ?? 0} XP
-            </strong>
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            Всего замеров:{' '}
-            <strong
-              className="font-mono tabular-nums text-[#38BDF8]"
-              data-testid="total-checkins-count"
-            >
-              {summary?.totalCheckinsAllTime ?? 0}
-            </strong>
-          </span>
+      {/* Realistic 5.0-Hour Daily Calibration Budget Bar (Not "5/5 Quests"!) */}
+      <div className="bg-[#131A26] border border-[#232E42] rounded-lg px-4 py-3 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#94A3B8]">
+            <span className="font-semibold text-[#F8FAFC]">Дневной бюджет калибровки</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Часы замеров сегодня:{' '}
+              <strong
+                className="font-mono tabular-nums text-[#10B981]"
+                data-testid="daily-calibrated-hours"
+              >
+                {calibratedHoursToday.toFixed(2)} / {DAILY_CALIBRATION_TARGET_HOURS.toFixed(1)} ч
+              </strong>{' '}
+              <span className="font-mono tabular-nums text-[#64748B]">
+                ({checkinsTodayCount}/{DAILY_CALIBRATION_TARGET_CHECKINS} × 15м)
+              </span>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Опыт:{' '}
+              <strong className="font-mono tabular-nums text-[#F59E0B]">
+                +{summary?.totalXpToday ?? 0} XP
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Всего в базе:{' '}
+              <strong
+                className="font-mono tabular-nums text-[#38BDF8]"
+                data-testid="total-checkins-count"
+              >
+                {summary?.totalCheckinsAllTime ?? 0}
+              </strong>
+            </span>
+          </div>
+
+          <a
+            href="/api/experiments/export"
+            download="chronos-experiments-export.json"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#2A3B56] text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Скачать JSON
+          </a>
         </div>
 
-        <a
-          href="/api/experiments/export"
-          download="chronos-experiments-export.json"
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-[#2A3B56] text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          Скачать JSON
-        </a>
+        {/* Visual 5.0h Progress Bar with 2.0h Minimum Milestone */}
+        <div className="space-y-1">
+          <div className="relative h-2 bg-[#0B0F17] border border-[#1E293B] rounded-full overflow-hidden">
+            <div
+              className="h-full rounded-full transition-all duration-200"
+              style={{
+                width: `${budgetPct}%`,
+                backgroundColor:
+                  calibratedHoursToday >= DAILY_CALIBRATION_TARGET_HOURS
+                    ? '#10B981'
+                    : calibratedHoursToday >= DAILY_CALIBRATION_MIN_HOURS
+                      ? '#38BDF8'
+                      : '#F59E0B',
+              }}
+            />
+            {/* 2.0h milestone marker (40% of 5.0h) */}
+            <div
+              title="Минимум дня: 2.0 ч (1 модуль = 8 замеров)"
+              className="absolute top-0 bottom-0 w-[2px] bg-[#64748B]/70"
+              style={{ left: '40%' }}
+            />
+          </div>
+          <div className="flex flex-wrap justify-between gap-2 text-[11px] text-[#64748B]">
+            <span>
+              {calibratedHoursToday >= DAILY_CALIBRATION_TARGET_HOURS
+                ? 'Лимит 5.0 ч выполнен — отдыхай от таймеров, данных за сегодня достаточно!'
+                : calibratedHoursToday >= DAILY_CALIBRATION_MIN_HOURS
+                  ? 'Базовый минимум дня (2.0 ч) закрыт · при желании добери до 5.0 ч'
+                  : `Минимум: ${DAILY_CALIBRATION_MIN_HOURS.toFixed(1)} ч (8 замеров) · Максимум дня: ${DAILY_CALIBRATION_TARGET_HOURS.toFixed(1)} ч (остальные ~${Math.max(0, awakeSpanFromCsv - DAILY_CALIBRATION_TARGET_HOURS).toFixed(0)} ч живи свободно без таймеров)`}
+            </span>
+            <span className="font-mono tabular-nums text-[#94A3B8]">
+              закрыто модулей: {summary?.completedQuestIdsToday.length ?? 0} (нужно 1–2, не все 5!)
+            </span>
+          </div>
+        </div>
       </div>
 
       {isTraining && trainProgress && (
@@ -571,88 +791,31 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         </div>
       )}
 
-      {/* Main 2-Column Desktop Workspace (lg: 1024px+ stays side-by-side even in split screen) */}
+      {/* Main 2-Column Desktop Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left 4 Columns: Compact Scannable Quest List + Closed-Loop Physics Calibration */}
+        {/* Left 4 Columns: Modular Protocol Picker (Pick 1-2 up to 5h) + Closed-Loop Calibration */}
         <aside className="lg:col-span-4 space-y-4">
           <section className="bg-[#131A26] border border-[#232E42] rounded-lg overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#1E293B] flex items-baseline justify-between gap-2">
-              <h2 className="text-sm font-semibold text-[#F8FAFC]">Протоколы и тесты</h2>
-              <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
-                {summary?.todayDateKey ?? 'сегодня'}
-              </span>
+            <div className="px-4 py-3 border-b border-[#1E293B] space-y-1">
+              <div className="flex items-baseline justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[#F8FAFC]">Модули на выбор (1–2 в день)</h2>
+                <span className="text-[11px] font-mono tabular-nums text-[#38BDF8]">лимит ≤ 5.0 ч</span>
+              </div>
+              <p className="text-[11px] text-[#94A3B8] leading-snug">
+                Все 5 подряд делать не надо (они под разные состояния): например, 3 ч со Штурманом + 2 ч статики = ровно 5 ч.
+              </p>
             </div>
 
-            <div className="divide-y divide-[#1E293B]">
-              {DAILY_CALIBRATION_QUESTS.map((q) => {
-                const isSelected = q.id === selectedQuest.id;
-                const isDoneToday = completedTodaySet.has(q.id);
-                const activeForQuest = summary?.sessions.find(
-                  (s) => s.questId === q.id && s.dateKey === summary.todayDateKey
-                );
-                const progressCount = activeForQuest?.checkinCount ?? 0;
+            <div className="divide-y divide-[#1E293B]">{coreQuests.map(renderQuestCard)}</div>
 
-                return (
-                  <div
-                    key={q.id}
-                    className={`transition-colors ${
-                      isSelected ? 'bg-[#172234]' : 'hover:bg-[#151D2B]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSelectQuestRow(q)}
-                      className="w-full text-left px-4 py-3 space-y-1 cursor-pointer"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-[#94A3B8]">
-                        <div className="flex items-center gap-1.5 truncate">
-                          <span className={isSelected ? 'text-[#38BDF8] font-semibold' : 'text-[#CBD5E1]'}>
-                            {q.code}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{q.durationHours} ч</span>
-                          <span aria-hidden="true">·</span>
-                          <span className={q.safeInComa ? 'text-[#6EE7B7]' : 'text-[#FCA5A5]'}>
-                            {q.safeInComa ? 'безопасно в коме' : 'после комы'}
-                          </span>
-                        </div>
-                        <span className="shrink-0 text-[#E2E8F0]">
-                          {progressCount}/{q.targetCheckins}
-                        </span>
-                      </div>
-
-                      <div className="text-xs font-semibold text-[#F8FAFC] flex items-center gap-1.5 leading-snug">
-                        {isDoneToday && <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0" />}
-                        <span>{q.titleRu}</span>
-                      </div>
-                    </button>
-
-                    {isSelected && (
-                      <div className="px-4 pb-3.5 pt-1 space-y-2.5 border-t border-[#1E293B]/70">
-                        <p className="text-xs text-[#94A3B8] leading-snug">{q.calibratesWhatRu}.</p>
-                        <ul className="text-[11px] text-[#CBD5E1] space-y-1 list-disc list-inside leading-snug">
-                          {q.protocolStepsRu.map((step, idx) => (
-                            <li key={idx}>{step}</li>
-                          ))}
-                        </ul>
-                        <div className="flex items-center justify-between gap-2 pt-1">
-                          <span className="text-[11px] font-mono tabular-nums text-[#F59E0B]">
-                            Награда +{q.xpReward} XP
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleStartQuest(q)}
-                            className="px-3.5 py-1.5 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                          >
-                            {activeForQuest ? 'Продолжить тест' : 'Начать тест'}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            {fallbackQuests.length > 0 && (
+              <div className="border-t border-[#232E42] bg-[#0E141F]">
+                <div className="px-4 py-2 text-[11px] font-medium text-[#94A3B8] border-b border-[#1E293B]">
+                  Запасной логгер (не цель дня — включай только при срыве)
+                </div>
+                <div className="divide-y divide-[#1E293B]">{fallbackQuests.map(renderQuestCard)}</div>
+              </div>
+            )}
           </section>
 
           {/* Closed-Loop Physics Calibration Card */}
@@ -672,7 +835,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
               </ul>
             ) : (
               <p className="text-xs text-[#94A3B8] leading-snug">
-                Сделай минимум 2 чек-ина подряд в одной сессии (разница ≤ 45 мин) — симулятор сам вычислит твой реальный расход и восстановление воли.
+                Сделай минимум 2 чек-ина подряд в одной сессии (интервал ≤ 45 мин) — симулятор сам вычислит твой реальный расход и восстановление воли.
               </p>
             )}
 
@@ -700,7 +863,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
           </section>
         </aside>
 
-        {/* Right 8 Columns: Live 206y Advisor + Fast 4-Slider Check-In + Journal */}
+        {/* Right 8 Columns: Live 206y Advisor + Fast Check-In + Journal */}
         <div className="lg:col-span-8 space-y-4">
           {/* Primary Focal Anchor: Live 206-Year PPO Advisor */}
           <section className="bg-[#131A26] border border-[#2A3B56] rounded-lg p-5 space-y-4">
@@ -736,10 +899,10 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
 
               <button
                 type="button"
-                onClick={() => setActualActionId(liveAdvisor.actionId)}
+                onClick={handleAcceptAdvisorMove}
                 className="px-4 py-2 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                Иду делать это
+                Принять ход · старт 15м
               </button>
             </div>
 
@@ -805,9 +968,9 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                   <span className="text-[#38BDF8] font-semibold">{selectedQuest.code}</span>
                   <span aria-hidden="true"> · </span>
                   <span>
-                    {activeSession
-                      ? `чек-ин ${activeSession.checkinCount}/${activeSession.targetCheckins}`
-                      : `цель ${selectedQuest.targetCheckins} чек-инов`}
+                    {activeSession && activeSession.questId === selectedQuest.id
+                      ? `сессия ${activeSession.checkinCount}/${activeSession.targetCheckins} замеров`
+                      : `${selectedQuest.durationHours.toFixed(1)} ч (${selectedQuest.targetCheckins} × 15м)`}
                   </span>
                 </div>
                 <h2 className="text-base font-bold text-[#F8FAFC]">{selectedQuest.titleRu}</h2>
@@ -840,40 +1003,68 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
               </div>
             </div>
 
-            {/* Wake Hour + Recent 15m Action */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pb-3 border-b border-[#1E293B]">
-              <div className="space-y-1.5">
-                <div className="flex items-baseline justify-between text-xs">
-                  <span className="text-[#CBD5E1] font-medium">Во сколько встал сегодня?</span>
+            {/* Exact Wake-Up Time Input + Recent 15m Action + Quick Hunger Context */}
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 pb-3 border-b border-[#1E293B]">
+              <div className="md:col-span-5 space-y-1.5">
+                <div className="flex items-baseline justify-between gap-2 text-xs">
+                  <label htmlFor="wake-time-input" className="text-[#CBD5E1] font-medium">
+                    Во сколько встал сегодня?
+                  </label>
                   <span
                     className="font-mono tabular-nums text-[11px] text-[#38BDF8]"
                     data-testid="hours-awake-display"
                   >
-                    без сна: {hoursAwake} ч
+                    без сна: {hoursAwake.toFixed(1)} ч
                   </span>
                 </div>
-                <div className="flex flex-wrap gap-1">
-                  {QUICK_WAKE_HOURS.map((h) => {
-                    const active = manualHoursAwake === null && wakeHour === h;
-                    return (
-                      <button
-                        key={h}
-                        type="button"
-                        onClick={() => handleSelectWakeHour(h)}
-                        className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#1E293B] text-white font-semibold ring-1 ring-[#38BDF8]'
-                            : 'bg-[#0B0F17] text-[#94A3B8] hover:text-white'
-                        }`}
-                      >
-                        {String(h).padStart(2, '0')}:00
-                      </button>
-                    );
-                  })}
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    id="wake-time-input"
+                    type="text"
+                    inputMode="numeric"
+                    placeholder="13:00"
+                    maxLength={5}
+                    aria-label="Время подъёма ЧЧ:ММ (24 часа)"
+                    value={wakeTimeHm}
+                    onChange={(e) => handleWakeInputRawChange(e.target.value)}
+                    onBlur={handleWakeInputBlur}
+                    onKeyDown={(e) => {
+                      if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        stepWakeTimeMinutes(15);
+                      } else if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        stepWakeTimeMinutes(-15);
+                      }
+                    }}
+                    className="w-[4.6rem] bg-[#0B0F17] border border-[#2A3B56] rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-center text-[#F8FAFC] focus:outline-none focus:border-[#38BDF8]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleChangeWakeTime(formatNowHm())}
+                    className="px-2.5 py-1.5 text-[11px] font-medium rounded-md bg-[#1E293B] text-[#E2E8F0] hover:bg-[#334155] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Встал сейчас
+                  </button>
+                  {['12:00', '13:00', '14:30'].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => handleChangeWakeTime(preset)}
+                      className={`px-2 py-1.5 text-[11px] font-mono tabular-nums rounded-md transition-colors cursor-pointer ${
+                        manualHoursAwake === null && wakeTimeHm === preset
+                          ? 'bg-[#1E293B] text-white ring-1 ring-[#38BDF8]'
+                          : 'bg-[#0B0F17] text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              <div className="space-y-1.5">
+              <div className="md:col-span-4 space-y-1.5">
                 <label htmlFor="ema-actual-action" className="block text-xs font-medium text-[#CBD5E1]">
                   Что делал последние 15 мин?
                 </label>
@@ -890,15 +1081,43 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                   ))}
                 </select>
               </div>
+
+              <div className="md:col-span-3 space-y-1.5">
+                <span className="block text-xs font-medium text-[#CBD5E1]">Голод сейчас</span>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { key: 'fed', label: 'Сыт' },
+                      { key: 'hungry', label: 'Пора есть' },
+                      { key: 'starving', label: 'Голоден' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setHungerLevel(opt.key)}
+                      className={`py-1.5 px-1 text-[11px] font-medium rounded-md transition-colors cursor-pointer truncate ${
+                        hungerLevel === opt.key
+                          ? opt.key === 'fed'
+                            ? 'bg-[#1E293B] text-[#6EE7B7] ring-1 ring-[#10B981]'
+                            : 'bg-[#1E293B] text-[#FBBF24] ring-1 ring-[#F59E0B]'
+                          : 'bg-[#0B0F17] text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             {/* Onion-Skin Caption */}
             <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs text-[#94A3B8]">
-              <span>Отметь 4 ощущения по шкале 0–10:</span>
+              <span>Отметь 4 ощущения по шкале 0–10 (тяни ползунок или кликни по смысловой метке):</span>
               <span className="text-[11px] font-mono text-[#64748B]">
                 {onionHistory.hasHistory
                   ? 'белая риска = −15м · полупрозрачные = −30м / −45м'
-                  : 'после 1-го замера на шкалах появятся метки −15м / −30м'}
+                  : 'после 1-го замера на шкалах появятся риски −15м / −30м'}
               </span>
             </div>
 
@@ -906,7 +1125,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
             <div className="space-y-4">
               <BorgSliderField
                 id="borg-energy"
-                label={`1. Бодрость (ИИ сам учтёт ${hoursAwake} ч без сна)`}
+                label={`1. Бодрость (ИИ сам учитывает ${hoursAwake.toFixed(1)} ч без сна)`}
                 value={energyBorg}
                 anchors={ENERGY_ANCHORS}
                 accentColor="#6366F1"
@@ -954,7 +1173,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
               >
                 <span className="inline-flex items-center gap-1.5 font-medium">
                   <SlidersHorizontal className="w-3.5 h-3.5 text-[#38BDF8]" />
-                  Точные параметры (по желанию: работа/практика сегодня, часы без сна, большой резерв)
+                  Точные параметры (по желанию: работа/практика сегодня, ручные часы без сна, большой резерв)
                 </span>
                 {showAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
               </button>
@@ -1000,8 +1219,8 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
 
                     <div className="space-y-1">
                       <div className="flex justify-between text-[11px] text-[#94A3B8]">
-                        <span>Часов без сна</span>
-                        <span className="font-mono tabular-nums text-[#6366F1]">{hoursAwake} ч</span>
+                        <span>Часов без сна (ручн.)</span>
+                        <span className="font-mono tabular-nums text-[#6366F1]">{hoursAwake.toFixed(1)} ч</span>
                       </div>
                       <input
                         id="test-hours-awake"
@@ -1076,7 +1295,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                 maxLength={500}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder="Заметка (необязательно): «жгло на 30-й мин», «поспал — злость ушла»..."
+                placeholder="Заметка (необязательно): «жгло на 30-й мин», «поел — отпустило»..."
                 className="flex-1 bg-[#0B0F17] border border-[#232E42] rounded-md px-3 py-2 text-xs text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none focus:border-[#38BDF8]"
               />
 
@@ -1096,7 +1315,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-sm font-semibold text-[#F8FAFC]">Журнал сохранённых замеров</h2>
               <span className="text-xs font-mono text-[#64748B]">
-                {loading ? 'Загрузка...' : 'data/experiments/'}
+                {loading ? 'Загрузка...' : `${summary?.totalCheckinsAllTime ?? 0} замеров сохранено`}
               </span>
             </div>
 
@@ -1166,23 +1385,21 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
             ) : (
               !loading && (
                 <p className="text-xs text-[#94A3B8]">
-                  Пока нет сохранённых чек-инов. Выбери протокол слева, отметь 4 шкалы выше и нажми «Записать 15-мин чек-ин».
+                  Пока нет сохранённых чек-инов. Забей время подъёма, отметь 4 шкалы выше и нажми «Записать 15-мин чек-ин».
                 </p>
               )
             )}
 
             {summary && summary.sessions.length > 0 && (
               <div className="pt-2 border-t border-[#1E293B] space-y-2">
-                <div className="text-xs text-[#94A3B8]">
-                  Сессии ({summary.sessions.length})
-                </div>
+                <div className="text-xs text-[#94A3B8]">Сессии ({summary.sessions.length})</div>
                 <div className="divide-y divide-[#1E293B]">
                   {summary.sessions.slice(0, 6).map((s) => (
                     <div key={s.id} className="py-2 flex items-center justify-between gap-3 text-xs">
                       <div className="min-w-0">
                         <span className="font-medium text-[#E2E8F0]">{s.title}</span>
                         <span className="text-[#64748B] font-mono tabular-nums ml-2">
-                          {s.dateKey} · {s.checkinCount}/{s.targetCheckins}
+                          {s.dateKey} · {s.checkinCount}/{s.targetCheckins} ({(s.checkinCount * 0.25).toFixed(2)} ч)
                         </span>
                       </div>
                       <button
@@ -1233,7 +1450,7 @@ function BorgSliderField({
         <label htmlFor={id} className="text-[#E2E8F0] font-medium">
           {label}
         </label>
-        <div className="flex items-baseline gap-2 font-mono tabular-nums">
+        <div className="flex items-center gap-2 font-mono tabular-nums">
           {delta !== null && (
             <>
               <span
@@ -1248,22 +1465,34 @@ function BorgSliderField({
               >
                 {delta === 0 ? 'как −15м' : `${delta > 0 ? '+' : ''}${delta.toFixed(1)} от −15м`}
               </span>
-              <span aria-hidden="true" className="text-[#475569]">·</span>
+              <span aria-hidden="true" className="text-[#475569]">
+                ·
+              </span>
             </>
           )}
-          <span className="text-[11px] text-[#94A3B8] hidden sm:inline">{describeAnchor(value, anchors)}</span>
-          <span className="font-bold text-sm" style={{ color: accentColor }}>
+          <span className="text-[11px] text-[#94A3B8] hidden sm:inline">
+            {describeAnchor(value, anchors)}
+          </span>
+          <span className="font-bold text-sm min-w-[2.2rem] text-right" style={{ color: accentColor }}>
             {value.toFixed(1)}
           </span>
         </div>
       </div>
 
-      {/* Onion-Skin Track */}
-      <div className="relative pt-1 pb-2">
-        <div className="relative h-2 bg-[#0B0F17] border border-[#1E293B] rounded-full overflow-visible pointer-events-none">
+      {/* Tactile Onion-Skin Track with Visible Thumb */}
+      <div className="relative py-2">
+        <div className="relative h-2.5 bg-[#0B0F17] border border-[#1E293B] rounded-full overflow-visible pointer-events-none">
           <div
             className="h-full rounded-full transition-all duration-100"
-            style={{ width: `${(value / 10) * 100}%`, backgroundColor: accentColor, opacity: 0.78 }}
+            style={{ width: `${(value / 10) * 100}%`, backgroundColor: accentColor, opacity: 0.8 }}
+          />
+          {/* Visible Draggable Handle */}
+          <div
+            className="absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-[#F8FAFC] border-2 shadow-sm transition-all duration-75"
+            style={{
+              left: `calc(${(value / 10) * 100}% - 7px)`,
+              borderColor: accentColor,
+            }}
           />
           {ghostMarks?.map((g) => (
             <div
@@ -1297,26 +1526,27 @@ function BorgSliderField({
         />
       </div>
 
-      {/* 1-Tap Numeric Borg Buttons (0..10) */}
+      {/* Human-Friendly Semantic Anchor Buttons (5-8 meaningful labels instead of 11 raw digits) */}
       {!compact && (
-        <div className="grid grid-cols-11 gap-1">
-          {BORG_QUICK_VALUES.map((v) => {
-            const active = Math.abs(value - v) < 0.01;
-            const wasPrev = prevMark !== null && Math.abs(prevMark.value - v) < 0.26;
+        <div className="flex flex-wrap gap-1">
+          {anchors.map((a) => {
+            const active = Math.abs(value - a.value) < 0.26;
+            const wasPrev = prevMark !== null && Math.abs(prevMark.value - a.value) < 0.26;
             return (
               <button
-                key={v}
+                key={a.value}
                 type="button"
-                onClick={() => onChange(v)}
-                className={`py-0.5 text-[10px] font-mono tabular-nums rounded transition-colors cursor-pointer ${
+                onClick={() => onChange(a.value)}
+                className={`px-2 py-0.5 text-[11px] rounded transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#1E293B] text-white font-semibold ring-1 ring-[#38BDF8]'
+                    ? 'bg-[#1E293B] text-white font-medium ring-1 ring-[#38BDF8]'
                     : wasPrev
                       ? 'bg-[#0B0F17] text-[#CBD5E1] ring-1 ring-[#475569]'
-                      : 'bg-[#0B0F17] text-[#64748B] hover:text-[#CBD5E1]'
+                      : 'bg-[#0B0F17] text-[#94A3B8] hover:text-[#E2E8F0]'
                 }`}
               >
-                {v}
+                <span className="font-mono tabular-nums text-[#64748B] mr-1">{a.value}</span>
+                {a.shortRu}
               </button>
             );
           })}

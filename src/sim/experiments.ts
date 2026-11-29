@@ -87,14 +87,47 @@ export function borgToPct(val: number): number {
 
 export type QuestCategory = 'stress_test' | 'baseline_control' | 'detox_probe' | 'ai_copilot' | 'coma_recovery';
 
+export const DAILY_CALIBRATION_TARGET_HOURS = 5.0;
+export const DAILY_CALIBRATION_TARGET_CHECKINS = 20; // 20 * 15m = 5.0h daily ceiling
+export const DAILY_CALIBRATION_MIN_HOURS = 2.0; // 8 * 15m = 1 completed core block
+
+/**
+ * Parses an exact "HH:MM" wake-up time string into fractional hours [0, 24).
+ */
+export function parseWakeTimeHm(hhmm: string): number | null {
+  if (typeof hhmm !== 'string') return null;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+    return null;
+  }
+  return h + min / 60;
+}
+
+/**
+ * Computes hours awake from an exact "HH:MM" wake-up time and reference Date,
+ * wrapping cleanly across midnight (e.g. woke at 13:15, now 02:45 -> 13.5h awake).
+ */
+export function computeHoursAwakeFromWakeTime(hhmm: string, now: Date = new Date()): number {
+  const wakeHours = parseWakeTimeHm(hhmm);
+  if (wakeHours === null) return 0;
+  const nowHours = now.getHours() + now.getMinutes() / 60;
+  const diff = (nowHours - wakeHours + 24) % 24;
+  return Math.max(0, Math.min(22, Math.round(diff * 10) / 10));
+}
+
 export interface DailyCalibrationQuest {
   id: string;
   code: string;
   titleRu: string;
   subtitleRu: string;
+  roleBadgeRu: string;
+  isSituationalFallback?: boolean;
   category: QuestCategory;
   durationHours: number;
-  targetCheckins: number; // 1 check-in every 15 min
+  targetCheckins: number; // Strictly durationHours * 4 (1 check-in per 15 min)
   xpReward: number;
   safeInComa: boolean;
   defaultActionId: ActionId;
@@ -103,69 +136,74 @@ export interface DailyCalibrationQuest {
 }
 
 /**
- * Genshin-style daily calibration quests (2–5h meaningful experiments, zero filler).
- * Each quest measures concrete physiological parameters of the user's digital twin.
+ * Modular calibration protocols: pick 1–2 modules per day up to the 5.0h (20 check-ins) daily budget
+ * (e.g. 3.0h AI Copilot/Coma Work + 2.0h Zero-Stimulus or Practice = 5.0h out of ~14.9h awake).
+ * Every quest satisfies targetCheckins === durationHours * 4 (exact 15-min slots).
  */
 export const DAILY_CALIBRATION_QUESTS: readonly DailyCalibrationQuest[] = [
   {
     id: 'quest_coma_recovery',
     code: 'D-01',
-    titleRu: 'Протокол выхода из комы ЦНС (безопасный день)',
-    subtitleRu: '4.5 ч · Работа без штурмов + чистый отдых без YouTube',
+    titleRu: 'Выход из комы ЦНС (работа + тихий отдых)',
+    subtitleRu: '3.0 ч · 12 чек-инов · Обязательная работа без штурмов и без YouTube',
+    roleBadgeRu: 'ОСНОВА В КОМЕ',
     category: 'coma_recovery',
-    durationHours: 4.5,
-    targetCheckins: 10,
-    xpReward: 120,
+    durationHours: 3.0,
+    targetCheckins: 12,
+    xpReward: 150,
     safeInComa: true,
     defaultActionId: ActionId.CLEAN_REST,
     protocolStepsRu: [
-      'Отметь стартовый утренний малый бак воли (часто ~2–3.5 из 10 при низкой большой воле).',
-      'Закрой обязательную работу короткими слотами без овердрафта до тошноты.',
-      'Между слотами делай чистый отдых (прогулка, чай, тишина) и фиксируй падение сопротивления каждые 15 мин.',
+      'Отметь стартовый малый бак воли после подъёма (в коме ЦНС обычно ~2–3.5 из 10).',
+      'Закрывай рабочие слоты без овердрафта до тошноты, чередуя с 15-мин чистым отдыхом.',
+      'Каждые 15 мин фиксируй, как ведёт себя жжение бака без дешёвого дофамина.',
     ],
-    calibratesWhatRu: 'Скорость восстановления малого и большого бака без YouTube',
+    calibratesWhatRu: 'Безопасный темп работы и восстановление малого бака в коме ЦНС',
   },
   {
     id: 'quest_ai_copilot_live',
     code: 'D-02',
-    titleRu: 'Жить по Штурману ИИ (3–5 часов в реальном времени)',
-    subtitleRu: '4.0 ч · Выполняй ходы 206-летней PPO и сверяй ощущения каждые 15 мин',
+    titleRu: 'Жить по Штурману ИИ (3 часа в реалтайме)',
+    subtitleRu: '3.0 ч · 12 чек-инов · Выполняй ходы 206-летней PPO каждые 15 мин',
+    roleBadgeRu: 'ОСНОВНОЙ РЕЖИМ',
     category: 'ai_copilot',
-    durationHours: 4.0,
+    durationHours: 3.0,
     targetCheckins: 12,
     xpReward: 180,
     safeInComa: true,
     defaultActionId: ActionId.PULSE_WORK,
     protocolStepsRu: [
-      'Каждые 15 минут вводи своё реальное состояние (Borg 0–10) — Штурман сразу подскажет следующий ход.',
-      'Следуй рекомендации нейросети (или отмечай, если сорвался / сделал другое действие).',
-      'Расхождения между прогнозом модели и твоими реальными ощущениями запишутся в data/experiments/.',
+      'Каждые 15 минут отмечай 4 шкалы состояния — Штурман сразу даёт следующий 15-мин ход.',
+      'Нажимай «Принять ход · старт 15м» (или честно отмечай, если сделал другое действие).',
+      'Все расхождения между моделью и живой ЦНС сохраняются для подгонки физики.',
     ],
-    calibratesWhatRu: 'Реальная точность политики PPO и расхождения физики с жизнью',
+    calibratesWhatRu: 'Точность советов 206-летнего двойника на твоём реальном дне',
   },
   {
     id: 'quest_zero_stimulus_2h',
     code: 'D-03',
-    titleRu: 'Тест «2 часа ничего не делать» (Zero-Stimulus)',
-    subtitleRu: '2.0 ч · Без YouTube, телефона и задач — чистая скука и сброс тяги',
+    titleRu: 'Тест «2 часа чистой статики» (Zero-Stimulus)',
+    subtitleRu: '2.0 ч · 8 чек-инов · Без YouTube, телефона и задач — сброс тяги',
+    roleBadgeRu: '+2Ч К ОСНОВЕ',
     category: 'baseline_control',
     durationHours: 2.0,
     targetCheckins: 8,
-    xpReward: 100,
+    xpReward: 120,
     safeInComa: true,
     defaultActionId: ActionId.CLEAN_REST,
     protocolStepsRu: [
-      'Убери YouTube, игры и мессенджеры на 2 часа (можно сидеть, лежать, ходить, смотреть в окно).',
-      'Каждые 15 минут ставь оценки по шкале 0–10: Бодрость, Малая воля, Настроение, Скука, Тяга.',
-      'Измеряет, через сколько минут скука ломается и начинает реально падать дофаминовая тяга.',
+      'Убери YouTube, игры и ленты на 2 часа (чай, окно, прогулка, лежание с закрытыми глазами).',
+      'Раз в 15 минут отмечай бодрость, малый бак, жжение/тягу и настроение.',
+      'Показывает точную минуту, когда скука ломается и дофаминовая тяга идёт вниз.',
     ],
-    calibratesWhatRu: 'Реальная скорость спада тяги и скуки на чистом отдыхе',
+    calibratesWhatRu: 'Реальная скорость спада тяги и восстановления ПФК на чистом отдыхе',
   },
   {
     id: 'quest_pure_practice_2h',
     code: 'D-04',
-    titleRu: 'Стресс-тест «2 часа практики подряд» (замер бака)',
-    subtitleRu: '2.0 ч · Только после выхода из комы · замер слива малого бака',
+    titleRu: 'Стресс-тест «2 часа практики подряд»',
+    subtitleRu: '2.0 ч · 8 чек-инов · Только вне комы ЦНС · замер ёмкости малого бака',
+    roleBadgeRu: 'ТОЛЬКО ВНЕ КОМЫ',
     category: 'stress_test',
     durationHours: 2.0,
     targetCheckins: 8,
@@ -173,29 +211,31 @@ export const DAILY_CALIBRATION_QUESTS: readonly DailyCalibrationQuest[] = [
     safeInComa: false,
     defaultActionId: ActionId.PRACTICE_DEEP,
     protocolStepsRu: [
-      'Проходи этот тест только при стабильном состоянии (не в глубокой коме ЦНС).',
-      'Каждые 15 минут отмечай, как быстро растёт сопротивление и на какой минуте малый бак уходит в ноль.',
-      'Останови тест сразу, если появляется тошнота / злость — это и есть твоя точная граница овердрафта.',
+      'Не совмещай в один день с D-01: запускай только когда вышел из комы ЦНС.',
+      'Каждые 15 минут фиксируй скорость слива малого бака и рост жжения.',
+      'Останови тест сразу при тошноте или злости — это и есть твой реальный порог овердрафта.',
     ],
-    calibratesWhatRu: 'Точный расход малого бака воли и рост трения на практике',
+    calibratesWhatRu: 'Реальная ёмкость малого бака воли и множитель овердрафта на практике',
   },
   {
     id: 'quest_youtube_binge_2h',
     code: 'D-05',
-    titleRu: 'Замер «2 часа YouTube / Игры» (эффект первой чипсины)',
-    subtitleRu: '2.0 ч · Если всё равно залипаешь — преврати это в точный замер',
+    titleRu: 'Аварийный замер «Залип в YouTube / Игры»',
+    subtitleRu: '1.5 ч · 6 чек-инов · Не цель на день! Включай только если уже сорвался',
+    roleBadgeRu: 'ПРИ СРЫВЕ',
+    isSituationalFallback: true,
     category: 'detox_probe',
-    durationHours: 2.0,
-    targetCheckins: 8,
-    xpReward: 90,
+    durationHours: 1.5,
+    targetCheckins: 6,
+    xpReward: 75,
     safeInComa: true,
     defaultActionId: ActionId.CHEAP_DOPAMINE,
     protocolStepsRu: [
-      'Вместо чувства вины при залипании — включи 15-минутные чек-ины прямо во время просмотра.',
-      'Фиксируй: растёт ли реально воля (обычно нет) и как меняется тяга и настроение после закрытия вкладки.',
-      'Через 15 минут ПОСЛЕ выхода из YouTube сделай контрольный чек-ин — это замер «отката».',
+      'Специально делать этот квест НЕ нужно — он нужен, только если ты уже открыл YouTube/игры.',
+      'Вместо самобичевания сними 4–5 чек-инов во время просмотра: даёт ли это реальный отдых баку.',
+      'Сделай финальный чек-ин через 15 минут после закрытия вкладки для замера дофаминового отката.',
     ],
-    calibratesWhatRu: 'Сила скачка тяги после первого ролика и эмоциональный откат YouTube',
+    calibratesWhatRu: 'Сила эффекта «первой чипсины» и тяжесть отката после YouTube',
   },
 ];
 
@@ -240,6 +280,10 @@ export interface ExperimentsSummaryResponse {
   sessions: ExperimentSession[];
   recentCheckins: ExperimentCheckin[];
   completedQuestIdsToday: string[];
+  checkinsTodayCount: number;
+  calibratedHoursToday: number;
+  dailyTargetHours: number;
+  dailyTargetCheckins: number;
   totalCheckinsAllTime: number;
   totalXpToday: number;
 }
@@ -385,19 +429,39 @@ export function validateCheckinPayload(
 export function computeDailyQuestsProgress(
   sessions: ExperimentSession[],
   todayDateKey: string
-): { completedQuestIdsToday: string[]; totalXpToday: number } {
+): {
+  completedQuestIdsToday: string[];
+  checkinsTodayCount: number;
+  calibratedHoursToday: number;
+  dailyTargetHours: number;
+  dailyTargetCheckins: number;
+  totalXpToday: number;
+} {
   const completedSet = new Set<string>();
+  let checkinsTodayCount = 0;
   for (const s of sessions) {
-    if (s.dateKey === todayDateKey && (s.status === 'completed' || s.checkinCount >= s.targetCheckins)) {
-      completedSet.add(s.questId);
+    if (s.dateKey === todayDateKey) {
+      checkinsTodayCount += Math.max(0, s.checkinCount || 0);
+      if (s.status === 'completed' || s.checkinCount >= s.targetCheckins) {
+        completedSet.add(s.questId);
+      }
     }
   }
   const completedQuestIdsToday = Array.from(completedSet);
-  const totalXpToday = completedQuestIdsToday.reduce((sum, qid) => {
+  const bonusXp = completedQuestIdsToday.reduce((sum, qid) => {
     const q = DAILY_CALIBRATION_QUESTS.find((x) => x.id === qid);
     return sum + (q ? q.xpReward : 0);
   }, 0);
-  return { completedQuestIdsToday, totalXpToday };
+  const totalXpToday = checkinsTodayCount * 10 + bonusXp;
+  const calibratedHoursToday = Number((checkinsTodayCount * 0.25).toFixed(2));
+  return {
+    completedQuestIdsToday,
+    checkinsTodayCount,
+    calibratedHoursToday,
+    dailyTargetHours: DAILY_CALIBRATION_TARGET_HOURS,
+    dailyTargetCheckins: DAILY_CALIBRATION_TARGET_CHECKINS,
+    totalXpToday,
+  };
 }
 
 export interface PhysicsCalibrationResult {

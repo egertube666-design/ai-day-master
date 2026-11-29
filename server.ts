@@ -78,7 +78,7 @@ async function readAllCheckins(): Promise<ExperimentCheckin[]> {
   }
 }
 
-async function writeDailyProgressFile(sessions: ExperimentSession[]): Promise<{ completedQuestIdsToday: string[]; totalXpToday: number; todayDateKey: string }> {
+async function writeDailyProgressFile(sessions: ExperimentSession[]) {
   const todayDateKey = getTodayDateKey();
   const progress = computeDailyQuestsProgress(sessions, todayDateKey);
   await fs.writeFile(
@@ -88,6 +88,10 @@ async function writeDailyProgressFile(sessions: ExperimentSession[]): Promise<{ 
         updatedAt: new Date().toISOString(),
         todayDateKey,
         completedQuestIdsToday: progress.completedQuestIdsToday,
+        checkinsTodayCount: progress.checkinsTodayCount,
+        calibratedHoursToday: progress.calibratedHoursToday,
+        dailyTargetHours: progress.dailyTargetHours,
+        dailyTargetCheckins: progress.dailyTargetCheckins,
         totalXpToday: progress.totalXpToday,
         totalSessions: sessions.length,
       },
@@ -109,17 +113,21 @@ async function startServer() {
   app.get('/api/experiments/summary', async (_req, res) => {
     try {
       const [sessions, allCheckins] = await Promise.all([readAllSessions(), readAllCheckins()]);
-      const { completedQuestIdsToday, totalXpToday, todayDateKey } = await writeDailyProgressFile(sessions);
+      const progress = await writeDailyProgressFile(sessions);
       const recentCheckins = allCheckins.slice(-120).reverse();
 
       const payload: ExperimentsSummaryResponse = {
         storageDir: 'data/experiments/',
-        todayDateKey,
+        todayDateKey: progress.todayDateKey,
         sessions,
         recentCheckins,
-        completedQuestIdsToday,
+        completedQuestIdsToday: progress.completedQuestIdsToday,
+        checkinsTodayCount: progress.checkinsTodayCount,
+        calibratedHoursToday: progress.calibratedHoursToday,
+        dailyTargetHours: progress.dailyTargetHours,
+        dailyTargetCheckins: progress.dailyTargetCheckins,
         totalCheckinsAllTime: allCheckins.length,
-        totalXpToday,
+        totalXpToday: progress.totalXpToday,
       };
       res.json(payload);
     } catch {
