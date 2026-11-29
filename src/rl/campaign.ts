@@ -17,6 +17,7 @@ export interface CampaignDaySample {
   macroWill: number;
   habit: number;
   dopamineHabit: number;
+  mood: number;
   cnsComa: boolean;
   breaks: number;
 }
@@ -33,21 +34,23 @@ export interface CampaignSummary {
   workCompletionRate: number;
   totalBreaks: number;
   comaDays: number;
+  comaExitDay: number | null;
   finalHabit: number;
   finalDopamineHabit: number;
+  finalMood: number;
   detoxCompleteDay: number | null;
   samples: CampaignDaySample[];
 }
 
 /**
  * Runs a full multi-month / multi-year virtual life campaign (up to maxDays or until goalHours)
- * using either a real MaskablePPO neural network or the Heroic Blitz baseline.
+ * starting from the user's real Nov-29 depleted CNS Coma state (macroWill=12%, YouTube=88%, morning small tank ~30%).
  */
 export function runLifeCampaign(
   policy: { type: 'ppo'; model: SerializedModel; deterministic?: boolean } | { type: 'heroic' },
   config: PhysicsConfig,
   dna: CalibratedDNA,
-  options?: { maxDays?: number; seed?: number; sampleEveryDays?: number }
+  options?: { maxDays?: number; seed?: number; sampleEveryDays?: number; initialMacroWill?: number }
 ): CampaignSummary {
   const maxDays = options?.maxDays ?? 730; // up to 2 years
   const sampleEveryDays = options?.sampleEveryDays ?? 10;
@@ -57,7 +60,7 @@ export function runLifeCampaign(
   let state: SimState = createInitialState(config, {
     initialHabit: 0.08,
     initialDopamineHabit: dna.initialDopamineHabit,
-    initialMacroWill: 100,
+    initialMacroWill: options?.initialMacroWill ?? 12,
     initialPracticeHours: 34.82,
     startHour: 0,
   });
@@ -65,6 +68,7 @@ export function runLifeCampaign(
   const samples: CampaignDaySample[] = [];
   let workDaysHit = 0;
   let comaDays = 0;
+  let comaExitDay: number | null = state.cnsComa ? null : 0;
   let reachedGoal = false;
   let daysElapsed = 0;
   let month1Practice = 0;
@@ -84,7 +88,7 @@ export function runLifeCampaign(
         const res = agent.evaluate(state, config, dna, rng, policy.type === 'ppo' ? (policy.deterministic ?? false) : false);
         action = res.action;
       } else {
-        action = selectHeroicBlitzAction(state, config);
+        action = selectHeroicBlitzAction(state, config, dna);
       }
       const step = stepEnvironment(state, action, config, dna, rng);
       dayPractice += step.practiceGained;
@@ -108,6 +112,9 @@ export function runLifeCampaign(
     if (detoxCompleteDay === null && state.dopamineHabit <= 0.15) {
       detoxCompleteDay = d;
     }
+    if (comaExitDay === null && !state.cnsComa) {
+      comaExitDay = d;
+    }
     if (dayWork >= config.dailyWorkTargetHours * 0.88) workDaysHit++;
     if (state.cnsComa) comaDays++;
 
@@ -120,6 +127,7 @@ export function runLifeCampaign(
         macroWill: Number(state.macroWill.toFixed(1)),
         habit: Number(state.habit.toFixed(3)),
         dopamineHabit: Number(state.dopamineHabit.toFixed(3)),
+        mood: Number(state.mood.toFixed(1)),
         cnsComa: state.cnsComa,
         breaks: dayBreaks,
       });
@@ -153,8 +161,10 @@ export function runLifeCampaign(
     workCompletionRate: Number((workDaysHit / Math.max(1, daysElapsed)).toFixed(2)),
     totalBreaks: state.totalBreaks,
     comaDays,
+    comaExitDay,
     finalHabit: Number(state.habit.toFixed(2)),
     finalDopamineHabit: Number(state.dopamineHabit.toFixed(2)),
+    finalMood: Number(state.mood.toFixed(1)),
     detoxCompleteDay,
     samples,
   };

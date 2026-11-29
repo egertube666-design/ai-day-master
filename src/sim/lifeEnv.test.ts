@@ -4,7 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { calibrateFromSttCsv, classifyActivity } from './csvParser';
 import {
+  computeBaselineMood,
+  computeDailyWillCap,
   computeFocusEfficiency,
+  computeMoodCeiling,
+  computeRestedDailyWillCap,
   createInitialState,
   createRng,
   encodeObservation,
@@ -12,8 +16,9 @@ import {
   simulateNovemberHydraulics,
   stepEnvironment,
 } from './lifeEnv';
-import { ActionId, DEFAULT_PHYSICS_CONFIG, NUM_ACTIONS, OBS_DIM } from './types';
+import { ActionId, DEFAULT_PHYSICS_CONFIG, NUM_ACTIONS, OBS_DIM, TICKS_PER_DAY } from './types';
 import { MaskablePPOAgent, validateSerializedModel } from '../rl/ppo';
+import { PRETRAINED_CHECKPOINTS } from '../rl/pretrainedModels';
 
 test('CSV sanitizer cleans micro-glitches, 34h forgotten sleep, and 43.8h retroactive meditation', () => {
   const csvPath = path.resolve(
@@ -32,16 +37,66 @@ test('CSV sanitizer cleans micro-glitches, 34h forgotten sleep, and 43.8h retroa
   );
   assert.equal(dna.vulnerabilityByHour.length, 24);
   assert.ok(dna.piggybackOverlapCount > 10, 'Should detect real simultaneous practice overlaps');
+  assert.ok(dna.medianMealGapHours >= 3.5 && dna.medianMealGapHours <= 6.0, `Expected CSV meal gap ~4.5h, got ${dna.medianMealGapHours}`);
+  assert.ok(dna.medianAwakeSpanHours >= 12.5 && dna.medianAwakeSpanHours <= 16.5, `Expected CSV awake span ~14.2h, got ${dna.medianAwakeSpanHours}`);
   assert.equal(classifyActivity('своя игра'), 'WORK_DEEP');
   assert.equal(classifyActivity('игры'), 'CHEAP_DOPAMINE');
+});
+
+test('Day-1 real depleted CNS reserve (12%) starts in CNS Coma and caps morning small tank at ~30% of normal', () => {
+  const day1 = createInitialState(DEFAULT_PHYSICS_CONFIG);
+  assert.equal(day1.macroWill, 12);
+  assert.equal(day1.cnsComa, true);
+  assert.equal(day1.dopamineHabit, 0.88);
+
+  const restedCap = computeRestedDailyWillCap(day1.habit, DEFAULT_PHYSICS_CONFIG, day1.dopamineHabit);
+  const ratio = day1.dailyWillCap / restedCap;
+  assert.ok(ratio >= 0.25 && ratio <= 0.36, `Expected morning small tank ~30% of rested cap, got ${(ratio * 100).toFixed(1)}%`);
+
+  // Smooth coupling: recovering macroWill from 12% -> 50% -> 100% steadily lifts morning small willpower cap
+  const capComa = computeDailyWillCap(0.08, true, 8.5, 42, DEFAULT_PHYSICS_CONFIG, 0.88, 12);
+  const capMid = computeDailyWillCap(0.08, false, 8.5, 15, DEFAULT_PHYSICS_CONFIG, 0.88, 50);
+  const capFull = computeDailyWillCap(0.08, false, 8.5, 8, DEFAULT_PHYSICS_CONFIG, 0.88, 100);
+  assert.ok(capComa < capMid && capMid < capFull, 'Morning dailyWillCap must increase smoothly with macroWill');
+});
+
+test('Emotional state (mood): acute anger/sadness penalizes practice, sleep resets toward baseline, ecstasy unlocks only with mastery', () => {
+  const dna = calibrateFromSttCsv('');
+  const rng = createRng(42);
+
+  // Day-1 ceiling prevents reaching ecstasy (90-100%) on Day 1
+  const day1Ceiling = computeMoodCeiling(0.08, 0.88, 34.82, 2000);
+  assert.ok(day1Ceiling < 65, `Day-1 mood ceiling should stay well below ecstasy, got ${day1Ceiling}`);
+
+  // 2000h mastery + strong habit + detoxed YouTube unlocks ecstasy ceiling near 100%
+  const masterCeiling = computeMoodCeiling(0.95, 0.02, 2000, 2000);
+  assert.ok(masterCeiling >= 95, `2000h mastery should unlock ecstasy ceiling, got ${masterCeiling}`);
+
+  // Sad/angry mood (<30) slashes PRACTICE_DEEP focus efficiency and raises resistance buildup
+  const calmState = createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 85, initialMood: 45 });
+  const angryState = createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 85, initialMood: 12 });
+  const effCalm = computeFocusEfficiency(calmState, ActionId.PRACTICE_DEEP, DEFAULT_PHYSICS_CONFIG);
+  const effAngry = computeFocusEfficiency(angryState, ActionId.PRACTICE_DEEP, DEFAULT_PHYSICS_CONFIG);
+  assert.ok(effAngry < effCalm * 0.75, 'Acute anger/sadness must heavily reduce practice efficiency');
+
+  const resCalm = stepEnvironment(calmState, ActionId.PRACTICE_DEEP, DEFAULT_PHYSICS_CONFIG, dna, createRng(5));
+  const resAngry = stepEnvironment(angryState, ActionId.PRACTICE_DEEP, DEFAULT_PHYSICS_CONFIG, dna, createRng(5));
+  assert.ok(resAngry.state.resistance > resCalm.state.resistance, 'Forcing practice while angry/sad must spike resistance');
+
+  // SLEEP resets acute low mood back up toward baseline
+  const tiredAngry = { ...angryState, energy: 30, mood: 12 };
+  const afterSleep = stepEnvironment(tiredAngry, ActionId.SLEEP, DEFAULT_PHYSICS_CONFIG, dna, rng);
+  const baseline = computeBaselineMood(tiredAngry.habit, tiredAngry.dopamineHabit, tiredAngry.cnsComa);
+  assert.ok(afterSleep.state.mood > 12 && afterSleep.state.mood <= baseline, 'Sleep must pull low mood back toward baseline');
 });
 
 test('Dual Willpower Tank overdraft drains Macro_Will and enforces CNS Coma hysteresis (20% enter / 45% exit)', () => {
   const dna = calibrateFromSttCsv('');
   const rng = createRng(10);
-  let state = createInitialState(DEFAULT_PHYSICS_CONFIG);
+  let state = createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 22 });
   state.dailyWill = 0;
   state.macroWill = 22;
+  state.cnsComa = false;
 
   // Pushing deep practice at 0 dailyWill should trigger overdraft -> Macro_Will drops < 20% -> CNS Coma
   const res1 = stepEnvironment(state, ActionId.PRACTICE_DEEP, DEFAULT_PHYSICS_CONFIG, dna, rng);
@@ -63,7 +118,7 @@ test('Dual Willpower Tank overdraft drains Macro_Will and enforces CNS Coma hyst
 test('Anti-cheat physics: sleepless zombie & startup friction & 10s/20s pulse habituation', () => {
   const dna = calibrateFromSttCsv('');
   const rng = createRng(77);
-  const rested = createInitialState(DEFAULT_PHYSICS_CONFIG);
+  const rested = createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 90, initialMood: 45 });
   rested.sleepLastNightHours = 8.5;
   const zombie = { ...rested, sleepLastNightHours: 3.5 };
 
@@ -93,13 +148,14 @@ test('November AI Commissar replay enters CNS Coma after 10.11–12.11 blitz', (
   );
 });
 
-test('MaskablePPO observation dim, action mask, one gradient update, and JSON serialization roundtrip', () => {
+test('MaskablePPO observation dim (26), action mask, one gradient update, and JSON serialization roundtrip', () => {
   const dna = calibrateFromSttCsv('');
   const state = createInitialState(DEFAULT_PHYSICS_CONFIG);
   const obs = encodeObservation(state, DEFAULT_PHYSICS_CONFIG, dna);
   assert.equal(obs.length, OBS_DIM);
+  assert.equal(OBS_DIM, 26);
 
-  const mask = getActionMask(state, DEFAULT_PHYSICS_CONFIG);
+  const mask = getActionMask(state, DEFAULT_PHYSICS_CONFIG, dna);
   assert.equal(mask.length, NUM_ACTIONS);
   assert.ok(mask.some(Boolean));
 
@@ -132,7 +188,7 @@ test('MaskablePPO observation dim, action mask, one gradient update, and JSON se
 test('Strict daily work cap: work never exceeds 3.0h and all work actions are masked once quota is reached', () => {
   const dna = calibrateFromSttCsv('');
   const rng = createRng(55);
-  let state = createInitialState(DEFAULT_PHYSICS_CONFIG);
+  let state = createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 85 });
   state.workTodayHours = 2.9;
 
   // One final slot of WORK_DEEP should clamp cleanly at 3.0h
@@ -158,7 +214,7 @@ test('YouTube habit suppresses Day-1 willpower, decays on clean detox days, and 
   const hooked = createInitialState(DEFAULT_PHYSICS_CONFIG, { initialHabit: 0.08, initialDopamineHabit: 0.88, initialMacroWill: 100 });
   const detoxed = createInitialState(DEFAULT_PHYSICS_CONFIG, { initialHabit: 0.08, initialDopamineHabit: 0.05, initialMacroWill: 100 });
 
-  assert.equal(hooked.macroWill, 100, 'Day 1 starts from 100% motivation tank');
+  assert.equal(hooked.macroWill, 100, 'Explicit 100% macro tank works when passed');
   assert.ok(hooked.dailyWillCap < detoxed.dailyWillCap, 'Strong YouTube habit must suppress morning willpower cap');
   assert.ok(hooked.craving > detoxed.craving, 'Strong YouTube habit must raise morning craving floor');
 
@@ -175,12 +231,151 @@ test('YouTube habit suppresses Day-1 willpower, decays on clean detox days, and 
   assert.ok(afterBinge.dayEnded);
   assert.ok(afterBinge.state.dopamineHabit > hooked.dopamineHabit, 'Heavy YouTube binge must reinforce addiction');
 
-  // Anti-cheat: SLEEP cannot farm dailyWill mid-day and is masked once daily sleep >= 9.5h
-  const tired = { ...hooked, energy: 30, dailyWill: 4, sleepTodayHours: 2.0 };
+  // Anti-cheat: SLEEP cannot farm dailyWill mid-day and is masked once daily sleep >= maxSleepBlock
+  const tired = { ...hooked, energy: 30, dailyWill: 4, sleepTodayHours: 2.0, hoursAwake: 13 };
   const afterSleepTick = stepEnvironment(tired, ActionId.SLEEP, DEFAULT_PHYSICS_CONFIG, dna, rng);
   assert.equal(afterSleepTick.state.dailyWill, 4, 'Sleep tick must not farm dailyWill mid-day');
-  const overslept = { ...hooked, energy: 30, sleepTodayHours: 9.5 };
-  assert.equal(getActionMask(overslept, DEFAULT_PHYSICS_CONFIG)[ActionId.SLEEP], false, 'Sleep must be masked at >= 9.5h');
+  const overslept = { ...hooked, energy: 30, sleepTodayHours: 10.25, hoursAwake: 13 };
+  assert.equal(getActionMask(overslept, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.SLEEP], false, 'Sleep must be masked past biological cap');
+});
+
+test('Biological hunger scale: eating locked when satiety > 50%, unlocks <= 50%, and restores energy with digestion delay', () => {
+  const dna = calibrateFromSttCsv('');
+  const rng = createRng(101);
+
+  // When full (satiety = 70%), CHORES and PULSE_CHORES must be strictly masked off
+  const fullState = createInitialState(DEFAULT_PHYSICS_CONFIG, { initialSatiety: 70, initialMacroWill: 80 });
+  const fullMask = getActionMask(fullState, DEFAULT_PHYSICS_CONFIG, dna);
+  assert.equal(fullMask[ActionId.CHORES], false, 'Cannot start eating when satiety > 50%');
+  assert.equal(fullMask[ActionId.PULSE_CHORES], false, 'Cannot start pulse-eating when satiety > 50%');
+
+  // When hungry (satiety = 44%), eating unlocks!
+  const hungryState = {
+    ...createInitialState(DEFAULT_PHYSICS_CONFIG, { initialSatiety: 44, initialMacroWill: 80 }),
+    energy: 50,
+    lastAction: ActionId.CLEAN_REST,
+  };
+  const hungryMask = getActionMask(hungryState, DEFAULT_PHYSICS_CONFIG, dna);
+  assert.equal(hungryMask[ActionId.CHORES], true, 'Eating must unlock when satiety <= 50%');
+  assert.equal(hungryMask[ActionId.PULSE_CHORES], true, 'Pulse-eating must unlock when satiety <= 50%');
+
+  // Tick 0 (eating): satiety jumps, digestion buffer queues up, energy does NOT jump immediately!
+  const eat1 = stepEnvironment(hungryState, ActionId.CHORES, DEFAULT_PHYSICS_CONFIG, dna, rng);
+  assert.ok(eat1.state.satiety > 75, 'Eating must increase satiety');
+  assert.ok(eat1.state.digestionEnergyBuffer >= 6, 'Eating must queue delayed digestion energy');
+  assert.equal(eat1.state.digestionDelayTicks, 1, 'Eating must have 15-min digestion onset delay');
+  assert.ok(eat1.state.energy <= hungryState.energy, 'Energy must NOT jump instantaneously on the eating tick');
+
+  // Meal completion inertia: after tick 1 (satiety ~82% < 88%), pawn completes realistic 30m meal (tick 2)
+  const midMealMask = getActionMask(eat1.state, DEFAULT_PHYSICS_CONFIG, dna);
+  assert.equal(midMealMask[ActionId.CHORES], true, 'Meal completion inertia must allow finishing tick 2 of a 30m meal');
+  assert.equal(midMealMask[ActionId.PRACTICE_DEEP], false, 'Meal completion inertia prevents walking away mid-meal');
+
+  const eat2 = stepEnvironment(eat1.state, ActionId.CHORES, DEFAULT_PHYSICS_CONFIG, dna, rng);
+  assert.equal(Math.round(eat2.state.satiety), 100, '30-min meal must fill satiety to 100%');
+  assert.equal(getActionMask(eat2.state, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.CHORES], false, 'Full 100% satiety must lock eating');
+
+  // Tick 1 after finishing meal (CLEAN_REST): digestion releases delayed energy smoothly upward!
+  const wait1 = stepEnvironment(eat2.state, ActionId.CLEAN_REST, DEFAULT_PHYSICS_CONFIG, dna, rng);
+  const wait2 = stepEnvironment(wait1.state, ActionId.CLEAN_REST, DEFAULT_PHYSICS_CONFIG, dna, rng);
+  const wait3 = stepEnvironment(wait2.state, ActionId.CLEAN_REST, DEFAULT_PHYSICS_CONFIG, dna, rng);
+  assert.ok(wait3.state.energy > eat2.state.energy + 3.0, 'Post-meal digestion must restore energy 30-60m after eating');
+
+  // Hard biological hunger force (satiety <= 18% while awake): forces eating (ZERO starving to 0%!)
+  const starving = { ...hungryState, satiety: 17 };
+  const starveMask = getActionMask(starving, DEFAULT_PHYSICS_CONFIG, dna);
+  assert.equal(starveMask[ActionId.PRACTICE_DEEP], false, 'Hard hunger <=18% must block PRACTICE_DEEP');
+  assert.equal(starveMask[ActionId.CLEAN_REST], false, 'Hard hunger <=18% must block CLEAN_REST until fed');
+  assert.equal(starveMask[ActionId.CHORES], true, 'Hard hunger <=18% must force eating');
+});
+
+test('Biological CSV sleep rails: monolithic sleep inertia and hard awake-span ceiling', () => {
+  const dna = calibrateFromSttCsv('');
+  // Mid-sleep at 3.0h (< minSleepCore ~7.85h): must lock strictly to SLEEP (no 3h micro-nap exploits)
+  const midSleep = {
+    ...createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 80 }),
+    lastAction: ActionId.SLEEP,
+    sleepCurrentBlockHours: 3.0,
+    energy: 65,
+  };
+  const midMask = getActionMask(midSleep, DEFAULT_PHYSICS_CONFIG, dna);
+  assert.equal(midMask[ActionId.SLEEP], true);
+  assert.equal(midMask[ActionId.PRACTICE_DEEP], false, 'Monolithic sleep inertia must prevent waking at 3h');
+  assert.equal(midMask[ActionId.CLEAN_REST], false, 'Monolithic sleep inertia must hold SLEEP until core sleep completes');
+
+  // Wide awake at 4h awake & 75% energy: cannot randomly sleep
+  const morningAwake = {
+    ...createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 80, initialHoursAwake: 4 }),
+    lastAction: ActionId.CLEAN_REST,
+    energy: 75,
+  };
+  assert.equal(getActionMask(morningAwake, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.SLEEP], false, 'Cannot sleep mid-morning when rested');
+
+  // Past hard awake ceiling (17.5h awake): forces SLEEP
+  const exhaustedAwake = {
+    ...morningAwake,
+    hoursAwake: 17.5,
+  };
+  const ceilingMask = getActionMask(exhaustedAwake, DEFAULT_PHYSICS_CONFIG, dna);
+  assert.equal(ceilingMask[ActionId.SLEEP], true, 'Hard awake ceiling must force SLEEP');
+  assert.equal(ceilingMask[ActionId.PRACTICE_DEEP], false);
+});
+
+test('206y pretrained PPO 7-day biological log audit: spaced 30m meals (<=50% start, >=3.75h gap), zero starvation, monolithic sleep', () => {
+  const csvPath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/stt_records_20261129_220715_7e48f6c4.csv'
+  );
+  const dna = calibrateFromSttCsv(fs.readFileSync(csvPath, 'utf-8'), 'stt_records_20261129_220715.csv');
+  const cfg = { ...DEFAULT_PHYSICS_CONFIG, dailyChoresTargetHours: dna.dailyChoresHours };
+  const agent = MaskablePPOAgent.fromSerializedModel(PRETRAINED_CHECKPOINTS.master);
+  const rng = createRng(2026);
+  let st = createInitialState(cfg, {
+    initialHabit: 0.08,
+    initialDopamineHabit: dna.initialDopamineHabit,
+    initialMacroWill: 12,
+    startHour: 9,
+  });
+
+  let globalTick = 0;
+  let lastMealStartGlobalTick = -999;
+  for (let d = 1; d <= 7; d++) {
+    let mealStarts = 0;
+    let eatTicks = 0;
+    let sleepTicks = 0;
+    let minSat = 100;
+    for (let t = 0; t < TICKS_PER_DAY; t++) {
+      const prevAct = st.lastAction;
+      const prevSat = st.satiety;
+      const a = agent.evaluate(st, cfg, dna, rng, false).action;
+      const isMeal = a === ActionId.CHORES || a === ActionId.PULSE_CHORES;
+      const wasMeal = prevAct === ActionId.CHORES || prevAct === ActionId.PULSE_CHORES;
+      if (isMeal) {
+        eatTicks++;
+        if (!wasMeal) {
+          mealStarts++;
+          assert.ok(prevSat <= 50.01, `Day ${d}: meal started above 50% satiety (${prevSat.toFixed(1)}%)`);
+          if (lastMealStartGlobalTick >= 0) {
+            const gapHours = (globalTick - lastMealStartGlobalTick) * 0.25;
+            assert.ok(gapHours >= 3.75, `Day ${d}: inter-meal gap too short (${gapHours}h) — meals must stay spaced!`);
+          }
+          lastMealStartGlobalTick = globalTick;
+        }
+      }
+      if (a === ActionId.SLEEP) sleepTicks++;
+      const res = stepEnvironment(st, a, cfg, dna, rng);
+      st = res.state;
+      globalTick++;
+      minSat = Math.min(minSat, st.satiety);
+      if (res.dayEnded) break;
+    }
+    assert.ok(mealStarts >= 2 && mealStarts <= 4, `Day ${d}: expected 2–4 meals/day, got ${mealStarts}`);
+    assert.ok(eatTicks >= 4, `Day ${d}: expected >=1.0h total meals/day, got ${eatTicks * 0.25}h`);
+    assert.ok(minSat >= 17, `Day ${d}: agent starved to ${minSat.toFixed(1)}% satiety`);
+    if (d >= 2) {
+      assert.ok(sleepTicks * 0.25 >= 7.0, `Day ${d}: expected realistic monolithic sleep >=7h, got ${sleepTicks * 0.25}h`);
+    }
+  }
 });
 
 

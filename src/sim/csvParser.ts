@@ -523,6 +523,56 @@ export function calibrateFromSttCsv(
     preferredSleepStartHour = Math.round((angle / (Math.PI * 2)) * 24) % 24;
   }
 
+  // 6. Biological Meal Cycles & Awake Span from real CSV records (hard physiology rails)
+  const eatRecords = validRecords.filter((r) => {
+    const a = r.activity.toLowerCase();
+    return a.includes('еда') || a.includes('eat') || a.includes('food');
+  });
+  const mealClusterRecords = validRecords.filter((r) => {
+    const a = r.activity.toLowerCase();
+    return a.includes('еда') || a.includes('готовк') || a.includes('eat') || a.includes('food');
+  });
+  const mealGapsHours: number[] = [];
+  for (let i = 1; i < eatRecords.length; i++) {
+    const gapH = (eatRecords[i].startMs - eatRecords[i - 1].endMs) / 3600000;
+    if (gapH >= 1.5 && gapH <= 12) mealGapsHours.push(gapH);
+  }
+  const medianMealGapHours = Number(
+    Math.max(3.0, Math.min(7.0, median(mealGapsHours, 4.47))).toFixed(2)
+  );
+  const mealDurations: number[] = [];
+  for (const r of mealClusterRecords) {
+    if (r.durationMinutes >= 5 && r.durationMinutes <= 120) {
+      mealDurations.push(r.durationMinutes);
+    }
+  }
+  const medianMealDurationMin = Number(
+    Math.max(15, Math.min(60, median(mealDurations, 30))).toFixed(1)
+  );
+
+  const longSleeps = validRecords.filter((r) => r.category === 'SLEEP' && r.durationMinutes >= 180);
+  const wakeToMealHours: number[] = [];
+  const awakeSpansHours: number[] = [];
+  for (let i = 0; i < longSleeps.length; i++) {
+    const wakeMs = longSleeps[i].endMs;
+    const firstMeal = eatRecords.find((e) => e.startMs >= wakeMs && e.startMs - wakeMs <= 10 * 3600000);
+    if (firstMeal) {
+      wakeToMealHours.push((firstMeal.startMs - wakeMs) / 3600000);
+    }
+    if (i + 1 < longSleeps.length) {
+      const awakeH = (longSleeps[i + 1].startMs - wakeMs) / 3600000;
+      if (awakeH >= 8 && awakeH <= 24) {
+        awakeSpansHours.push(awakeH);
+      }
+    }
+  }
+  const medianWakeToFirstMealHours = Number(
+    Math.max(0.5, Math.min(4.0, median(wakeToMealHours, 1.59))).toFixed(2)
+  );
+  const medianAwakeSpanHours = Number(
+    Math.max(12.0, Math.min(18.0, median(awakeSpansHours, 14.2))).toFixed(2)
+  );
+
   // Generate RimWorld-style Traits from real log statistics
   const traits: PawnTrait[] = [];
 
@@ -591,6 +641,13 @@ export function calibrateFromSttCsv(
     });
   }
 
+  traits.push({
+    id: 'meal_sleep_biology',
+    titleRu: `Биология: еда каждые ~${medianMealGapHours.toFixed(1)} ч · сон ~${avgSleepHours} ч`,
+    detailRu: `Жёсткие рамки из CSV: первый приём через ~${medianWakeToFirstMealHours.toFixed(1)} ч после пробуждения, есть нельзя при сытости >50%, бодрствование ~${medianAwakeSpanHours.toFixed(1)} ч.`,
+    polarity: 'neutral',
+  });
+
   return {
     sourceName,
     totalRawRows: rows.length - 1,
@@ -605,6 +662,10 @@ export function calibrateFromSttCsv(
     dailyChoresHours,
     avgSleepHours,
     preferredSleepStartHour,
+    medianMealGapHours,
+    medianMealDurationMin,
+    medianWakeToFirstMealHours,
+    medianAwakeSpanHours,
     initialDopamineHabit,
     piggybackOverlapMinutes: Math.round(piggybackOverlapMinutes),
     piggybackOverlapCount,
@@ -662,6 +723,10 @@ export function buildFallbackDNA(
     dailyChoresHours: 1.65,
     avgSleepHours: 9.1,
     preferredSleepStartHour: 4,
+    medianMealGapHours: 4.47,
+    medianMealDurationMin: 30,
+    medianWakeToFirstMealHours: 1.59,
+    medianAwakeSpanHours: 14.2,
     initialDopamineHabit: 0.88,
     piggybackOverlapMinutes: 940,
     piggybackOverlapCount: 28,

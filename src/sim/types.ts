@@ -11,7 +11,7 @@ export enum ActionId {
 }
 
 export const NUM_ACTIONS = 9;
-export const OBS_DIM = 23;
+export const OBS_DIM = 26;
 export const TICKS_PER_DAY = 96; // 15-minute intervals
 
 export interface ActionMeta {
@@ -73,11 +73,11 @@ export const ACTION_META: Record<ActionId, ActionMeta> = {
   [ActionId.PULSE_CHORES]: {
     id: ActionId.PULSE_CHORES,
     key: 'PULSE_CHORES',
-    labelRu: 'Пульс 10с/20с + быт',
-    shortRu: 'Пульс+быт',
+    labelRu: 'Пульс 10с/20с + еда/быт',
+    shortRu: 'Пульс+еда',
     station: 'kitchen',
-    color: '#22D3EE',
-    descriptionRu: 'Осознанные импульсы во время готовки, еды и похода в магазин (0.22× практики, спасает стрик).',
+    color: '#FBBF24',
+    descriptionRu: 'Осознанные импульсы во время готовки и еды (0.22× практики, восстанавливает сытость).',
   },
   [ActionId.CHORES]: {
     id: ActionId.CHORES,
@@ -201,6 +201,11 @@ export interface CalibratedDNA {
   dailyChoresHours: number;
   avgSleepHours: number;
   preferredSleepStartHour: number;
+  /** Biological meal & wake cycles extracted from CSV (hard physiology rails) */
+  medianMealGapHours: number; // ~4.47h between meals in user's CSV
+  medianMealDurationMin: number; // ~32 min meal+cooking duration
+  medianWakeToFirstMealHours: number; // ~1.59h after wake to first meal
+  medianAwakeSpanHours: number; // ~14.2h awake between sleeps
   initialDopamineHabit: number; // 0..1 calibrated from daily CHEAP_DOPAMINE hours
   piggybackOverlapMinutes: number;
   piggybackOverlapCount: number;
@@ -211,14 +216,19 @@ export interface CalibratedDNA {
 export interface SimState {
   day: number;
   tickInDay: number; // 0..95
-  // 6 Core physiological scales (0..100) + Habit (0..1) + PulseFreshness (0..1)
+  // Core physiological scales (0..100) + Habit (0..1) + PulseFreshness (0..1)
   energy: number;
+  satiety: number; // 0..100 biological fullness (0 = starving, 50 = eating unlock threshold, 100 = full)
+  digestionEnergyBuffer: number; // 0..30 delayed post-meal energy released 15–60 min after eating
+  digestionDelayTicks: number; // 15-min digestion onset delay before energy rises
+  hoursAwake: number; // continuous hours since last sleep block (drives biological sleep pressure)
   dailyWill: number;
   dailyWillCap: number;
   macroWill: number;
   cnsComa: boolean;
   resistance: number;
   craving: number;
+  mood: number; // 0..100 emotional state (0-20 anger/deep sadness, ~38-42 sad-neutral baseline, 90-100 ecstasy unlocked near 2000h)
   habit: number; // 0..1 practice habit strength
   dopamineHabit: number; // 0..1 persistent YouTube/Games addiction strength (takes weeks to detox)
   burnout: number; // 0..100
@@ -227,6 +237,7 @@ export interface SimState {
   workTodayHours: number;
   practiceTodayHours: number;
   choresTodayHours: number;
+  mealsToday: number;
   dopamineTodayHours: number;
   sleepTodayHours: number;
   sleepLastNightHours: number;

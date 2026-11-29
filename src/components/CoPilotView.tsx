@@ -12,11 +12,13 @@ import {
 } from '../sim/types';
 import {
   computeDailyWillCap,
+  computeRestedDailyWillCap,
   computeStability,
   createInitialState,
   createRng,
   stepEnvironment,
 } from '../sim/lifeEnv';
+import { describeMoodFrom100 } from '../sim/experiments';
 import { MaskablePPOAgent } from '../rl/ppo';
 
 interface CoPilotViewProps {
@@ -36,6 +38,7 @@ interface PresetScenario {
   cnsComa: boolean;
   resistance: number;
   craving: number;
+  mood: number;
   habit: number;
   dopamineHabit: number;
   workDone: number;
@@ -46,16 +49,17 @@ interface PresetScenario {
 
 const QUICK_SCENARIOS: PresetScenario[] = [
   {
-    id: 'morning_fresh',
-    label: 'День 1 · Старт с YouTube 88%',
-    hour: 10,
+    id: 'now_coma_nov29',
+    label: 'Сейчас · Кома ЦНС 12% + YouTube 88%',
+    hour: 11,
     sleepHours: 8.5,
-    energy: 86,
-    dailyWill: 30,
-    macroWill: 100,
-    cnsComa: false,
-    resistance: 10,
-    craving: 34,
+    energy: 74,
+    dailyWill: 10,
+    macroWill: 12,
+    cnsComa: true,
+    resistance: 18,
+    craving: 36,
+    mood: 35,
     habit: 0.08,
     dopamineHabit: 0.88,
     workDone: 0,
@@ -64,40 +68,42 @@ const QUICK_SCENARIOS: PresetScenario[] = [
     justExitedYoutube: false,
   },
   {
+    id: 'angry_sad',
+    label: 'Злость / сильная грусть — что делать?',
+    hour: 21,
+    sleepHours: 7.0,
+    energy: 36,
+    dailyWill: 6,
+    macroWill: 34,
+    cnsComa: true,
+    resistance: 58,
+    craving: 60,
+    mood: 12,
+    habit: 0.12,
+    dopamineHabit: 0.72,
+    workDone: 2.0,
+    choresDone: 1.0,
+    practiceDone: 0.25,
+    justExitedYoutube: false,
+  },
+  {
     id: 'after_youtube',
     label: 'Только вышел из YouTube',
     hour: 17,
     sleepHours: 8.0,
     energy: 58,
-    dailyWill: 12,
-    macroWill: 66,
+    dailyWill: 10,
+    macroWill: 48,
     cnsComa: false,
     resistance: 52,
     craving: 72,
+    mood: 28,
     habit: 0.14,
     dopamineHabit: 0.82,
     workDone: 1.5,
     choresDone: 1.0,
     practiceDone: 0.25,
     justExitedYoutube: true,
-  },
-  {
-    id: 'november_coma',
-    label: 'Кома ЦНС (как 22.11)',
-    hour: 15,
-    sleepHours: 6.5,
-    energy: 46,
-    dailyWill: 5,
-    macroWill: 16,
-    cnsComa: true,
-    resistance: 64,
-    craving: 65,
-    habit: 0.1,
-    dopamineHabit: 0.85,
-    workDone: 0.5,
-    choresDone: 0.5,
-    practiceDone: 0,
-    justExitedYoutube: false,
   },
   {
     id: 'detoxed_master',
@@ -110,6 +116,7 @@ const QUICK_SCENARIOS: PresetScenario[] = [
     cnsComa: false,
     resistance: 14,
     craving: 10,
+    mood: 68,
     habit: 0.65,
     dopamineHabit: 0.05,
     workDone: 1.0,
@@ -127,19 +134,21 @@ function formatHourTick(tick: number): string {
 }
 
 export const CoPilotView: React.FC<CoPilotViewProps> = ({ activeModel, config, dna }) => {
-  const [hour, setHour] = useState(14);
-  const [sleepHours, setSleepHours] = useState(7.5);
-  const [energy, setEnergy] = useState(68);
-  const [dailyWill, setDailyWill] = useState(24);
-  const [macroWill, setMacroWill] = useState(66);
-  const [cnsComa, setCnsComa] = useState(false);
-  const [resistance, setResistance] = useState(32);
-  const [craving, setCraving] = useState(34);
+  const [hour, setHour] = useState(11);
+  const [sleepHours, setSleepHours] = useState(8.5);
+  const [energy, setEnergy] = useState(74);
+  const [satiety, setSatiety] = useState(55);
+  const [dailyWill, setDailyWill] = useState(10);
+  const [macroWill, setMacroWill] = useState(12);
+  const [cnsComa, setCnsComa] = useState(true);
+  const [resistance, setResistance] = useState(18);
+  const [craving, setCraving] = useState(36);
+  const [mood, setMood] = useState(35);
   const [habit, setHabit] = useState(0.08);
   const [dopamineHabit, setDopamineHabit] = useState(dna.initialDopamineHabit);
-  const [workDone, setWorkDone] = useState(1.0);
-  const [choresDone, setChoresDone] = useState(0.75);
-  const [practiceDone, setPracticeDone] = useState(0.25);
+  const [workDone, setWorkDone] = useState(0);
+  const [choresDone, setChoresDone] = useState(0.5);
+  const [practiceDone, setPracticeDone] = useState(0);
   const [justExitedYoutube, setJustExitedYoutube] = useState(false);
 
   const applyPreset = (p: PresetScenario) => {
@@ -151,6 +160,7 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({ activeModel, config, d
     setCnsComa(p.cnsComa);
     setResistance(p.resistance);
     setCraving(p.craving);
+    setMood(p.mood);
     setHabit(p.habit);
     setDopamineHabit(p.dopamineHabit);
     setWorkDone(p.workDone);
@@ -162,20 +172,35 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({ activeModel, config, d
   const agent = useMemo(() => MaskablePPOAgent.fromSerializedModel(activeModel), [activeModel]);
 
   const probeState: SimState = useMemo(() => {
+    const estWakeHour = ((dna.preferredSleepStartHour + Math.round(dna.avgSleepHours)) % 24 + 24) % 24;
+    const estHoursAwake = ((hour - estWakeHour) % 24 + 24) % 24;
     const s = createInitialState(config, {
       initialHabit: habit,
       initialDopamineHabit: dopamineHabit,
       initialMacroWill: macroWill,
+      initialMood: mood,
+      initialSatiety: satiety,
+      initialHoursAwake: Math.min(20, estHoursAwake),
       startHour: hour,
     });
     s.sleepLastNightHours = sleepHours;
     s.energy = energy;
+    s.satiety = satiety;
     s.macroWill = macroWill;
     s.cnsComa = cnsComa || macroWill < config.comaEnterThreshold;
-    s.dailyWillCap = computeDailyWillCap(s.habit, s.cnsComa, s.sleepLastNightHours, s.burnout, config, s.dopamineHabit);
+    s.dailyWillCap = computeDailyWillCap(
+      s.habit,
+      s.cnsComa,
+      s.sleepLastNightHours,
+      s.burnout,
+      config,
+      s.dopamineHabit,
+      s.macroWill
+    );
     s.dailyWill = Math.min(dailyWill, s.dailyWillCap);
     s.resistance = resistance;
     s.craving = craving;
+    s.mood = mood;
     s.workTodayHours = workDone;
     s.choresTodayHours = choresDone;
     s.practiceTodayHours = practiceDone;
@@ -184,14 +209,18 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({ activeModel, config, d
     return s;
   }, [
     config,
+    dna.preferredSleepStartHour,
+    dna.avgSleepHours,
     hour,
     sleepHours,
     energy,
+    satiety,
     dailyWill,
     macroWill,
     cnsComa,
     resistance,
     craving,
+    mood,
     habit,
     dopamineHabit,
     workDone,
@@ -199,6 +228,12 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({ activeModel, config, d
     practiceDone,
     justExitedYoutube,
   ]);
+
+  const restedMorningCap = useMemo(
+    () => computeRestedDailyWillCap(habit, config, dopamineHabit),
+    [habit, config, dopamineHabit]
+  );
+  const moodInfo = useMemo(() => describeMoodFrom100(mood), [mood]);
 
   const evalResult = useMemo(() => {
     const rng = createRng(777);
@@ -255,8 +290,11 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({ activeModel, config, d
   const vulnNow = dna.vulnerabilityByHour[hour % 24] ?? 1.0;
 
   const rationale = useMemo(() => {
+    if (probeState.mood < 25) {
+      return 'Острая грусть или злость (<2.5/10 по Borg): практика сейчас теряет до 58% КПД и стоит на +70% дороже по воле. Лучший сброс — сон или чистый отдых без экрана.';
+    }
     if (probeState.cnsComa) {
-      return 'Большой бак ЦНС в коме (<20%). Нейросеть избегает героических штурмов, защищает остаток воли и копит восстановление до порога выхода 45%.';
+      return 'Большой бак ЦНС в коме (<20%), поэтому утренний малый бак заряжается лишь на ~30%. Нейросеть избегает героических штурмов, бережёт волю и копит восстановление до порога выхода 45%.';
     }
     if (evalResult.action === ActionId.PULSE_WORK || evalResult.action === ActionId.PULSE_CHORES) {
       return 'Оптимальный «дешёвый» вход: пульс 10с/20с даёт двойной прогресс при 25% трате воли и вешает скидку −30% трения на следующую чистую практику.';
@@ -274,10 +312,10 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({ activeModel, config, d
       return 'Быт и еда снимают фоновое сопротивление и закрывают обязательную дневную квоту без просадки суточного бака воли.';
     }
     if (evalResult.action === ActionId.SLEEP) {
-      return 'Бодрость критически просела. Продолжение работы в режиме «зомби без сна» уронит КПД до 30% и гарантирует срыв.';
+      return 'Бодрость критически просела или нужно сбросить эмоциональный спад. Продолжение в режиме «зомби» уронит КПД до 30% и гарантирует срыв.';
     }
     return bestMeta.descriptionRu;
-  }, [probeState.cnsComa, evalResult.action, bestMeta.descriptionRu]);
+  }, [probeState.mood, probeState.cnsComa, evalResult.action, bestMeta.descriptionRu]);
 
   return (
     <div className="space-y-5">
@@ -353,13 +391,23 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({ activeModel, config, d
               onChange={setEnergy}
             />
             <SliderField
+              id="cp-satiety"
+              label="Сытость / Голод (есть можно ≤50%)"
+              value={satiety}
+              min={5}
+              max={100}
+              step={5}
+              display={`${satiety}%${satiety > 50 ? ' · сыт' : satiety <= 20 ? ' · голод!' : ' · можно поесть'}`}
+              onChange={setSatiety}
+            />
+            <SliderField
               id="cp-daily-will"
               label="Мелкий суточный бак воли"
               value={dailyWill}
               min={0}
               max={Math.round(probeState.dailyWillCap)}
               step={1}
-              display={`${Math.min(dailyWill, Math.round(probeState.dailyWillCap))} / ${Math.round(probeState.dailyWillCap)}`}
+              display={`${Math.min(dailyWill, Math.round(probeState.dailyWillCap))} / ${Math.round(probeState.dailyWillCap)} (~${Math.round((probeState.dailyWillCap / Math.max(1, restedMorningCap)) * 100)}% от нормы)`}
               onChange={setDailyWill}
             />
             <SliderField
@@ -375,6 +423,16 @@ export const CoPilotView: React.FC<CoPilotViewProps> = ({ activeModel, config, d
                 if (v < config.comaEnterThreshold) setCnsComa(true);
                 if (v >= config.comaExitThreshold) setCnsComa(false);
               }}
+            />
+            <SliderField
+              id="cp-mood"
+              label="Эмоциональное состояние (Borg 0–10)"
+              value={mood}
+              min={0}
+              max={100}
+              step={5}
+              display={`${moodInfo.borg.toFixed(1)}/10 · ${moodInfo.labelRu}`}
+              onChange={setMood}
             />
             <SliderField
               id="cp-resistance"

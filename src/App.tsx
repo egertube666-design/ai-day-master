@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, Cpu, Square } from 'lucide-react';
 import {
   CalibratedDNA,
@@ -14,15 +14,28 @@ import { MaskablePPOAgent, selectHeroicBlitzAction, validateSerializedModel } fr
 import { PRETRAINED_CHECKPOINTS, PRETRAINED_HISTORY } from './rl/pretrainedModels';
 import type { WorkerInboundMessage, WorkerOutboundMessage } from './rl/trainer.worker';
 import { BrainPresetId, ColonyView } from './components/ColonyView';
-import { TrainingLabView } from './components/TrainingLabView';
-import { DnaCalibrationView } from './components/DnaCalibrationView';
-import { CoPilotView } from './components/CoPilotView';
-import { PhysicsPcView } from './components/PhysicsPcView';
 
-type TabId = 'colony' | 'training' | 'dna' | 'copilot' | 'physics';
+const TrainingLabView = lazy(() =>
+  import('./components/TrainingLabView').then((m) => ({ default: m.TrainingLabView }))
+);
+const DnaCalibrationView = lazy(() =>
+  import('./components/DnaCalibrationView').then((m) => ({ default: m.DnaCalibrationView }))
+);
+const CoPilotView = lazy(() =>
+  import('./components/CoPilotView').then((m) => ({ default: m.CoPilotView }))
+);
+const DailyQuestsView = lazy(() =>
+  import('./components/DailyQuestsView').then((m) => ({ default: m.DailyQuestsView }))
+);
+const PhysicsPcView = lazy(() =>
+  import('./components/PhysicsPcView').then((m) => ({ default: m.PhysicsPcView }))
+);
+
+type TabId = 'colony' | 'quests' | 'training' | 'dna' | 'copilot' | 'physics';
 
 const TABS: { id: TabId; label: string }[] = [
   { id: 'colony', label: 'Колония' },
+  { id: 'quests', label: 'Дейлики и Тесты' },
   { id: 'training', label: 'Обучение ИИ' },
   { id: 'dna', label: 'ДНК логов' },
   { id: 'copilot', label: 'Штурман' },
@@ -30,7 +43,7 @@ const TABS: { id: TabId; label: string }[] = [
 ];
 
 const ATTACHED_CSV_URL = '/assets/aistudio/stt_records_20261129_220715_7e48f6c4.csv';
-const CUSTOM_MODEL_STORAGE_KEY = 'chronos-twin-custom-ppo-v3';
+const CUSTOM_MODEL_STORAGE_KEY = 'chronos-twin-custom-ppo-v5';
 
 function loadSavedCustomModel(): SerializedModel | null {
   try {
@@ -52,12 +65,12 @@ export default function App() {
   const [customModel, setCustomModel] = useState<SerializedModel | null>(() => loadSavedCustomModel());
   const [selectedBrain, setSelectedBrain] = useState<BrainPresetId>('master');
 
-  // Colony playback state — starts in user's real Day-1 state (100% tank, 8% practice habit, 88% YouTube habit)
+  // Colony playback state — starts in user's real Nov-29 CNS Coma state (12% macro reserve, ~30% morning tank, 8% practice habit, 88% YouTube habit)
   const [simState, setSimState] = useState<SimState>(() =>
     createInitialState(DEFAULT_PHYSICS_CONFIG, {
       initialHabit: 0.08,
       initialDopamineHabit: 0.88,
-      initialMacroWill: 100,
+      initialMacroWill: 12,
       startHour: 9,
     })
   );
@@ -137,7 +150,7 @@ export default function App() {
         for (let i = 0; i < tickCount; i++) {
           const action = colonyAgent
             ? colonyAgent.evaluate(cur, config, dna, simRngRef.current, false).action
-            : selectHeroicBlitzAction(cur, config);
+            : selectHeroicBlitzAction(cur, config, dna);
           const res = stepEnvironment(cur, action, config, dna, simRngRef.current);
           cur = res.state;
         }
@@ -164,7 +177,7 @@ export default function App() {
       createInitialState(config, {
         initialHabit: 0.08,
         initialDopamineHabit: dna.initialDopamineHabit,
-        initialMacroWill: 100,
+        initialMacroWill: 12,
         startHour: 9,
       })
     );
@@ -178,7 +191,7 @@ export default function App() {
         createInitialState(config, {
           initialHabit: 0.08,
           initialDopamineHabit: dna.initialDopamineHabit,
-          initialMacroWill: 100,
+          initialMacroWill: 12,
           startHour: 9,
         })
       );
@@ -202,7 +215,7 @@ export default function App() {
   }, []);
 
   const handleStartTraining = useCallback(
-    (mode: 'scratch' | 'warm_start', totalUpdates: number) => {
+    (mode: 'scratch' | 'warm_start', totalUpdates: number, configOverride?: PhysicsConfig) => {
       setWorkerError(null);
       if (workerRef.current) {
         workerRef.current.terminate();
@@ -251,7 +264,7 @@ export default function App() {
         mode,
         initialModel: mode === 'warm_start' ? activeNeuralModel : undefined,
         totalUpdates,
-        config,
+        config: configOverride ?? config,
         dna,
         seed: Math.floor(Math.random() * 100000),
       };
@@ -405,46 +418,69 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'training' && (
-          <TrainingLabView
-            config={config}
-            dna={dna}
-            activeModel={activeNeuralModel}
-            noviceModel={PRETRAINED_CHECKPOINTS.novice}
-            masterModel={PRETRAINED_CHECKPOINTS.master}
-            history={trainingHistory}
-            isTraining={isTraining}
-            trainProgress={trainProgress}
-            onStartTraining={handleStartTraining}
-            onStopTraining={handleStopTraining}
-            onUpdateConfig={handleUpdateConfig}
-            onActivateModel={handleActivateModel}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="bg-[#131A26] border border-[#232E42] rounded-lg p-6 text-xs text-[#94A3B8]">
+              Загрузка раздела...
+            </div>
+          }
+        >
+          {activeTab === 'quests' && (
+            <DailyQuestsView
+              activeModel={activeNeuralModel}
+              config={config}
+              dna={dna}
+              onApplyCalibratedPhysics={handleUpdateConfig}
+              onRetrainWithCalibratedPhysics={(patch) => {
+                const nextConfig = { ...config, ...patch };
+                setConfig(nextConfig);
+                setActiveTab('training');
+                handleStartTraining('warm_start', 60, nextConfig);
+              }}
+            />
+          )}
 
-        {activeTab === 'dna' && (
-          <DnaCalibrationView dna={dna} config={config} onUploadCsv={handleUploadCsv} />
-        )}
+          {activeTab === 'training' && (
+            <TrainingLabView
+              config={config}
+              dna={dna}
+              activeModel={activeNeuralModel}
+              noviceModel={PRETRAINED_CHECKPOINTS.novice}
+              masterModel={PRETRAINED_CHECKPOINTS.master}
+              history={trainingHistory}
+              isTraining={isTraining}
+              trainProgress={trainProgress}
+              onStartTraining={handleStartTraining}
+              onStopTraining={handleStopTraining}
+              onUpdateConfig={handleUpdateConfig}
+              onActivateModel={handleActivateModel}
+            />
+          )}
 
-        {activeTab === 'copilot' && (
-          <CoPilotView activeModel={activeNeuralModel} config={config} dna={dna} />
-        )}
+          {activeTab === 'dna' && (
+            <DnaCalibrationView dna={dna} config={config} onUploadCsv={handleUploadCsv} />
+          )}
 
-        {activeTab === 'physics' && (
-          <PhysicsPcView
-            config={config}
-            dna={dna}
-            activeModel={activeNeuralModel}
-            isTraining={isTraining}
-            onUpdateConfig={handleUpdateConfig}
-            onResetConfig={handleResetConfig}
-            onImportModel={handleImportModel}
-            onStartWarmRetrain={() => {
-              setActiveTab('training');
-              handleStartTraining('warm_start', 30);
-            }}
-          />
-        )}
+          {activeTab === 'copilot' && (
+            <CoPilotView activeModel={activeNeuralModel} config={config} dna={dna} />
+          )}
+
+          {activeTab === 'physics' && (
+            <PhysicsPcView
+              config={config}
+              dna={dna}
+              activeModel={activeNeuralModel}
+              isTraining={isTraining}
+              onUpdateConfig={handleUpdateConfig}
+              onResetConfig={handleResetConfig}
+              onImportModel={handleImportModel}
+              onStartWarmRetrain={() => {
+                setActiveTab('training');
+                handleStartTraining('warm_start', 30);
+              }}
+            />
+          )}
+        </Suspense>
       </main>
     </div>
   );

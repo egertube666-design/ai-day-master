@@ -42,7 +42,7 @@ function randn(rng: RngFn): number {
 
 /**
  * Pure Float32 2-hidden-layer MLP with Tanh activations, exact backprop, and Adam optimizer.
- * Shares identical architecture (22 -> 64 -> 64 -> out) with the downloadable Python PyTorch trainer.
+ * Shares identical architecture (26 -> 48 -> 48 -> out) with the downloadable Python PyTorch trainer.
  */
 export class MLP {
   readonly inputDim: number;
@@ -436,7 +436,7 @@ export class MaskablePPOAgent {
     deterministic = false
   ): PolicyEvalResult {
     const obs = encodeObservation(state, config, dna);
-    const mask = getActionMask(state, config);
+    const mask = getActionMask(state, config, dna);
     const { out: logits } = this.actor.forward(obs);
     const { out: valOut } = this.critic.forward(obs);
     const probsArr = maskedSoftmax(logits, mask);
@@ -494,24 +494,43 @@ export class MaskablePPOAgent {
     const valBuf = new Float32Array(N);
     const doneBuf = new Uint8Array(N);
 
-    // Domain-randomized initial state across 3 real life phases so PPO masters:
-    // Phase 1 (50%): Day-1 "weak cards" (low habit, strong YouTube addiction 60-92%)
-    // Phase 2 (30%): Mid detox transition (growing habit, fading YouTube habit)
-    // Phase 3 (20%): Detoxed mastery (high habit, low YouTube habit)
+    // Domain-randomized initial state across 4 real life phases so PPO masters:
+    // Phase 1 (30%): Real Nov-29 rock-bottom CNS Coma (macroWill 8-22%, morning small tank ~30%, YouTube 65-92%)
+    // Phase 2 (25%): Post-coma detoxing (macroWill 45-75%, YouTube 40-80%, low habit)
+    // Phase 3 (25%): Mid transition (macroWill 65-95%, fading YouTube 15-45%, growing habit)
+    // Phase 4 (20%): Detoxed mastery (macroWill 78-100%, YouTube 0-16%, high habit)
     const regimeRoll = rng();
     const initHabit =
-      regimeRoll < 0.5 ? 0.05 + rng() * 0.15 : regimeRoll < 0.8 ? 0.25 + rng() * 0.3 : 0.6 + rng() * 0.32;
+      regimeRoll < 0.3
+        ? 0.05 + rng() * 0.12
+        : regimeRoll < 0.55
+          ? 0.08 + rng() * 0.2
+          : regimeRoll < 0.8
+            ? 0.28 + rng() * 0.32
+            : 0.6 + rng() * 0.32;
     const initDopa =
-      regimeRoll < 0.5
-        ? Math.max(0.55, dna.initialDopamineHabit - 0.18 + rng() * 0.22)
-        : regimeRoll < 0.8
-          ? 0.2 + rng() * 0.38
-          : rng() * 0.16;
-    const startMacro = rng() < 0.15 ? 16 + rng() * 14 : 72 + rng() * 28;
+      regimeRoll < 0.3
+        ? Math.max(0.6, dna.initialDopamineHabit - 0.14 + rng() * 0.18)
+        : regimeRoll < 0.55
+          ? 0.38 + rng() * 0.42
+          : regimeRoll < 0.8
+            ? 0.15 + rng() * 0.3
+            : rng() * 0.16;
+    const startMacro =
+      regimeRoll < 0.3
+        ? 8 + rng() * 14
+        : regimeRoll < 0.55
+          ? 45 + rng() * 30
+          : 70 + rng() * 30;
+    const lowMoodRoll = rng();
+    const initMood = lowMoodRoll < 0.25 ? 10 + rng() * 18 : undefined;
     let state = createInitialState(config, {
       initialHabit: initHabit,
       initialDopamineHabit: clamp(initDopa, 0, 0.95),
       initialMacroWill: startMacro,
+      initialMood: initMood,
+      initialSatiety: 32 + rng() * 52,
+      initialHoursAwake: rng() * 8,
       startHour: Math.floor(rng() * 6) + 7,
     });
 
@@ -526,7 +545,7 @@ export class MaskablePPOAgent {
 
     for (let t = 0; t < N; t++) {
       const obs = encodeObservation(state, config, dna);
-      const mask = getActionMask(state, config);
+      const mask = getActionMask(state, config, dna);
       const { out: logits } = this.actor.forward(obs);
       const { out: valOut } = this.critic.forward(obs);
       const probs = maskedSoftmax(logits, mask, probsScratch);
@@ -798,21 +817,30 @@ export function validateSerializedModel(raw: unknown): { ok: true; model: Serial
  * Transparent non-RL baseline: "Heroic 4h Blitz" (like forcing 4h = 100% in AI Commissar).
  * Used strictly as a benchmark to compare against the trained MaskablePPO neural network.
  */
-export function selectHeroicBlitzAction(state: SimState, config: PhysicsConfig): ActionId {
-  const mask = getActionMask(state, config);
+export function selectHeroicBlitzAction(
+  state: SimState,
+  config: PhysicsConfig,
+  dna?: Pick<CalibratedDNA, 'avgSleepHours' | 'medianAwakeSpanHours'>
+): ActionId {
+  const mask = getActionMask(state, config, dna);
   if (state.breakTicksRemaining > 0) {
     return mask[ActionId.CHEAP_DOPAMINE] ? ActionId.CHEAP_DOPAMINE : ActionId.CLEAN_REST;
   }
   const hour = Math.floor((state.tickInDay / TICKS_PER_DAY) * 24);
-  if (state.energy < 22 || (hour >= 1 && hour < 9 && state.energy < 82)) {
+  if (
+    state.energy < 22 ||
+    (state.lastAction === ActionId.SLEEP && state.sleepCurrentBlockHours > 0 && mask[ActionId.SLEEP]) ||
+    (hour >= 1 && hour < 9 && state.energy < 82)
+  ) {
     if (mask[ActionId.SLEEP]) return ActionId.SLEEP;
+  }
+  // Eat when genuinely hungry (satiety <= 45% and eating is unlocked)
+  if (state.satiety <= 45 && mask[ActionId.CHORES]) {
+    return ActionId.CHORES;
   }
   // In deep CNS coma, heroic grinder can barely push 1-2 slots before collapsing into rest
   if (state.cnsComa && state.resistance > 48) {
     return ActionId.CLEAN_REST;
-  }
-  if (state.choresTodayHours < config.dailyChoresTargetHours * 0.6 && hour >= 12 && mask[ActionId.CHORES]) {
-    return ActionId.CHORES;
   }
   // Heroic 4h Blitz mindset: aggressively push pure practice first (like 10.11–12.11) up to 4h, then brute-force work
   if (state.practiceTodayHours < 2.0 && mask[ActionId.PRACTICE_DEEP]) {
@@ -824,5 +852,5 @@ export function selectHeroicBlitzAction(state: SimState, config: PhysicsConfig):
   if (state.practiceTodayHours < 4.0 && mask[ActionId.PRACTICE_DEEP]) {
     return ActionId.PRACTICE_DEEP;
   }
-  return ActionId.CLEAN_REST;
+  return mask[ActionId.CLEAN_REST] ? ActionId.CLEAN_REST : (mask.findIndex(Boolean) as ActionId);
 }

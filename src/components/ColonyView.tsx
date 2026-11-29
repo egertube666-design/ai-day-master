@@ -8,7 +8,8 @@ import {
   SimState,
   TICKS_PER_DAY,
 } from '../sim/types';
-import { computeStability } from '../sim/lifeEnv';
+import { computeMoodCeiling, computeRestedDailyWillCap, computeStability } from '../sim/lifeEnv';
+import { describeMoodFrom100 } from '../sim/experiments';
 import { ColonyCanvas } from './ColonyCanvas';
 
 export type BrainPresetId = 'novice' | 'intermediate' | 'master' | 'custom' | 'heroic';
@@ -106,6 +107,11 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
     : state.dailyWill <= 0.5
       ? 'КРЕДИТ ×2.2'
       : 'СТАБИЛЕН';
+
+  const restedMorningCap = computeRestedDailyWillCap(state.habit, config, state.dopamineHabit);
+  const morningCapPctOfNorm = Math.round((state.dailyWillCap / Math.max(1, restedMorningCap)) * 100);
+  const moodCeiling = computeMoodCeiling(state.habit, state.dopamineHabit, state.totalPracticeHours, config.goalHours);
+  const moodInfo = describeMoodFrom100(state.mood);
 
   const brainOptions: { id: BrainPresetId; label: string }[] = [
     { id: 'novice', label: 'Эпоха 1: Нуб' },
@@ -211,7 +217,10 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
                 <span className="w-2.5 h-2.5 rounded-xs bg-[#0EA5E9]" />Пульс 10с/20с
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-xs bg-[#F59E0B]" />Быт/еда
+                <span className="w-2.5 h-2.5 rounded-xs bg-[#F59E0B]" />Еда / быт
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-[#FBBF24]" />Пульс+еда
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-xs bg-[#A78BFA]" />Отдых
@@ -289,7 +298,7 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
               <span className="text-xs text-[#64748B]">/ {config.dailyChoresTargetHours.toFixed(2)} ч</span>
             </div>
             <div className="mt-1 text-[11px] text-[#94A3B8]">
-              Сон прошлой ночью: {state.sleepLastNightHours.toFixed(1)} ч
+              Приёмов пищи: {state.mealsToday} · Сон: {state.sleepLastNightHours.toFixed(1)} ч
             </div>
           </div>
 
@@ -326,10 +335,27 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
           <MeterRow
             label="Мелкий суточный бак"
             value={state.dailyWill}
-            max={Math.max(10, state.dailyWillCap)}
-            unit={`/ ${Math.round(state.dailyWillCap)}`}
-            barColor={state.dailyWill < 6 ? '#EF4444' : '#F59E0B'}
-            statusText={state.dailyWill < 6 ? 'НА ПАРАХ' : 'ДОСТУПЕН'}
+            max={Math.max(10, restedMorningCap)}
+            unit={`/ ${Math.round(state.dailyWillCap)} (норма ${Math.round(restedMorningCap)})`}
+            barColor={state.dailyWill < 4 ? '#EF4444' : state.cnsComa ? '#F97316' : '#F59E0B'}
+            statusText={
+              state.dailyWill < 4
+                ? 'НА ПАРАХ'
+                : morningCapPctOfNorm < 85
+                  ? `ПОТОЛОК УТРА ~${morningCapPctOfNorm}%`
+                  : 'ДОСТУПЕН'
+            }
+            ticks={
+              morningCapPctOfNorm < 96
+                ? [
+                    {
+                      pct: Math.min(99, morningCapPctOfNorm),
+                      label: `Потолок сегодняшнего утра из-за большой воли (${morningCapPctOfNorm}%)`,
+                      color: '#38BDF8',
+                    },
+                  ]
+                : undefined
+            }
           />
 
           <MeterRow
@@ -377,7 +403,46 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
           </div>
 
           <div className="pt-2 border-t border-[#1E293B] space-y-3">
-            <MeterRow label="Бодрость (Energy)" value={state.energy} barColor="#6366F1" />
+            <MeterRow
+              label="Бодрость (Energy)"
+              value={state.energy}
+              barColor="#6366F1"
+              statusText={
+                state.sleepCurrentBlockHours > 0
+                  ? `СПИТ ${state.sleepCurrentBlockHours.toFixed(1)} ч`
+                  : `БЕЗ СНА ${state.hoursAwake.toFixed(1)} ч`
+              }
+            />
+            <MeterRow
+              label="Сытость (Голод)"
+              value={state.satiety}
+              max={100}
+              barColor={state.satiety <= 20 ? '#EF4444' : state.satiety <= 50 ? '#F59E0B' : '#10B981'}
+              statusText={
+                state.digestionEnergyBuffer > 0.5
+                  ? `ПЕРЕВАРИВАНИЕ (+${Math.round(state.digestionEnergyBuffer)} эн.)`
+                  : state.satiety <= 20
+                    ? 'ГОЛОДЕН'
+                    : state.satiety > 50
+                      ? 'СЫТ (есть нельзя)'
+                      : 'МОЖНО ПОЕСТЬ'
+              }
+              ticks={[
+                { pct: 20, label: 'Голод <20% (штраф к фокусу)', color: '#EF4444' },
+                { pct: 50, label: 'Био-порог еды ≤50% (выше есть нельзя)', color: '#F59E0B' },
+              ]}
+            />
+            <MeterRow
+              label="Настроение (Mood · Borg)"
+              value={state.mood}
+              max={100}
+              barColor={moodInfo.color}
+              statusText={`${moodInfo.labelRu} · ${moodInfo.borg.toFixed(1)}/10`}
+              ticks={[
+                { pct: 30, label: 'Злость/грусть <30% (сброс через сон)', color: '#EF4444' },
+                { pct: Math.min(99, Math.round(moodCeiling)), label: `Потолок радости сейчас (${Math.round(moodCeiling)}%)`, color: '#A78BFA' },
+              ]}
+            />
             <MeterRow
               label="Сопротивление (Resistance)"
               value={state.resistance}

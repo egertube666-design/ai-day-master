@@ -267,10 +267,12 @@ async function main() {
       const choresHrs = ((actionShares[5] ?? 0) + (actionShares[6] ?? 0)) * 24;
       const sleepPenalty = sleepHrs < 7.8 ? (7.8 - sleepHrs) * 10 : 0;
       const choresPenalty = choresHrs < dna.dailyChoresHours - 0.35 ? (dna.dailyChoresHours - choresHrs) * 8 : 0;
+      const comaEscapeBonus = evalCamp.comaExitDay !== null ? Math.max(0, 30 - evalCamp.comaExitDay) * 0.8 : -40;
       const campScore =
         evalCamp.avgPracticePerDay * 14 +
-        evalCamp.workCompletionRate * 45 -
-        evalCamp.comaDays * 3.5 -
+        evalCamp.workCompletionRate * 45 +
+        comaEscapeBonus -
+        evalCamp.comaDays * 1.4 -
         evalCamp.totalBreaks * 0.5 -
         sleepPenalty -
         choresPenalty +
@@ -285,7 +287,7 @@ async function main() {
       }
       const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
       console.log(
-        `[EVAL] Rnd ${String(r).padStart(3)}/${totalRounds} (${yrs}y, ${elapsed}s) | prac/d=${evalCamp.avgPracticePerDay.toFixed(2)}h (m1=${evalCamp.month1PracticePerDay.toFixed(2)}h->after=${evalCamp.detoxedPracticePerDay.toFixed(2)}h, detoxD=${evalCamp.detoxCompleteDay ?? '-'}) | work=${Math.round(evalCamp.workCompletionRate * 100)}% | sleep=${sleepHrs.toFixed(1)}h | chores=${choresHrs.toFixed(2)}h | breaks90d=${evalCamp.totalBreaks} | coma=${evalCamp.comaDays}d | score=${campScore.toFixed(1)}`
+        `[EVAL] Rnd ${String(r).padStart(3)}/${totalRounds} (${yrs}y, ${elapsed}s) | prac/d=${evalCamp.avgPracticePerDay.toFixed(2)}h (m1=${evalCamp.month1PracticePerDay.toFixed(2)}h->after=${evalCamp.detoxedPracticePerDay.toFixed(2)}h, detoxD=${evalCamp.detoxCompleteDay ?? '-'}, comaExitD=${evalCamp.comaExitDay ?? '-'}) | work=${Math.round(evalCamp.workCompletionRate * 100)}% | sleep=${sleepHrs.toFixed(1)}h | chores=${choresHrs.toFixed(2)}h | breaks90d=${evalCamp.totalBreaks} | coma=${evalCamp.comaDays}d | score=${campScore.toFixed(1)}`
       );
     } else if (r === 1 || r % 35 === 0) {
       const yrs = (totalSteps / TICKS_PER_DAY / 365).toFixed(1);
@@ -364,9 +366,11 @@ async function main() {
     pracDay: campMaster.avgPracticePerDay,
     month1Prac: campMaster.month1PracticePerDay,
     detoxedPrac: campMaster.detoxedPracticePerDay,
+    comaExitDay: campMaster.comaExitDay,
     detoxDay: campMaster.detoxCompleteDay,
     finalDopa: campMaster.finalDopamineHabit,
     finalHabit: campMaster.finalHabit,
+    finalMood: campMaster.finalMood,
     work: campMaster.workCompletionRate,
     maxWorkDay,
     breaks: campMaster.totalBreaks,

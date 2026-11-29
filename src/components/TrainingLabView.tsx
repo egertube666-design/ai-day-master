@@ -140,7 +140,7 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <h1 className="text-xl font-bold text-[#F8FAFC]">
-              Лаборатория обучения MaskablePPO (нейросеть 23 → {activeModel.hiddenDim} → {activeModel.hiddenDim} → 9)
+              Лаборатория обучения MaskablePPO (нейросеть 26 → {activeModel.hiddenDim} → {activeModel.hiddenDim} → 9)
             </h1>
             <p className="text-sm text-[#94A3B8]">
               Настоящее обучение с подкреплением (Actor-Critic + GAE + Adam) в Web Worker без блокировки интерфейса.
@@ -152,6 +152,11 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
                   : `${Math.round(activeModel.totalStepsTrained / 96)} вирт. дней`}
               </span>{' '}
               ({activeModel.totalStepsTrained.toLocaleString('ru-RU')} шагов)
+            </p>
+            <p className="text-xs text-[#94A3B8] bg-[#0B0F17] border border-[#1E293B] rounded px-3 py-1.5 inline-block">
+              <span className="text-[#10B981] font-semibold">0% вхолостую:</span> 206 вирт. лет — это не одна жизнь, а{' '}
+              <span className="font-mono text-[#E2E8F0]">1 296 отдельных забегов</span> по 16–64 дня строго по этапу{' '}
+              <span className="font-mono text-[#38BDF8]">0 → 2 000 ч</span> с конечной волей (30% Кома ЦНС · 25% Детокс YouTube · 25% Разгон · 20% Финиш к 2000ч).
             </p>
           </div>
 
@@ -395,7 +400,8 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
                     <td className="py-2.5 pr-3 font-sans font-medium text-[#F8FAFC]">
                       <div>{c.label}</div>
                       <div className="text-[11px] font-mono text-[#94A3B8]">
-                        Мес.1 (детокс): {c.month1PracticePerDay.toFixed(2)} ч/д → после: {c.detoxedPracticePerDay.toFixed(2)} ч/д
+                        Мес.1 (кома+детокс): {c.month1PracticePerDay.toFixed(2)} ч/д → после: {c.detoxedPracticePerDay.toFixed(2)} ч/д
+                        {c.comaExitDay !== null ? ` · Кома снята на ${c.comaExitDay} д.` : ' · В коме 180д'}
                         {c.detoxCompleteDay ? ` · YouTube снят на ${c.detoxCompleteDay} д.` : ` · YouTube ${Math.round(c.finalDopamineHabit * 100)}%`}
                       </div>
                     </td>
