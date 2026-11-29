@@ -1,0 +1,881 @@
+import {
+  ActionId,
+  CalibratedDNA,
+  DEFAULT_PHYSICS_CONFIG,
+  LogCategory,
+  MentalBreakType,
+  NOVEMBER_COMMISSAR_DATA,
+  NUM_ACTIONS,
+  OBS_DIM,
+  PhysicsConfig,
+  SimState,
+  StepResult,
+  TICKS_PER_DAY,
+} from './types';
+
+export type RngFn = () => number;
+
+/** Fast deterministic Mulberry32 PRNG */
+export function createRng(seed: number): RngFn {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function clamp(val: number, min: number, max: number): number {
+  return val < min ? min : val > max ? max : val;
+}
+
+export function actionToLogCategory(action: ActionId): LogCategory {
+  switch (action) {
+    case ActionId.SLEEP:
+      return 'SLEEP';
+    case ActionId.WORK_DEEP:
+      return 'WORK_DEEP';
+    case ActionId.WORK_SHALLOW:
+    case ActionId.PULSE_WORK:
+      return 'WORK_SHALLOW';
+    case ActionId.PRACTICE_DEEP:
+      return 'PRACTICE';
+    case ActionId.CHORES:
+    case ActionId.PULSE_CHORES:
+      return 'CHORES';
+    case ActionId.CLEAN_REST:
+      return 'CLEAN_REST';
+    case ActionId.CHEAP_DOPAMINE:
+      return 'CHEAP_DOPAMINE';
+  }
+}
+
+export function computeDailyWillCap(
+  habit: number,
+  cnsComa: boolean,
+  sleepLastNightHours: number,
+  burnout: number,
+  config: PhysicsConfig,
+  dopamineHabit = 0.0
+): number {
+  // Strong YouTube habit suppresses available morning willpower until weaned off
+  const baseCap = config.baseWillpowerCap - dopamineHabit * 11 + habit * config.habitWillpowerBonus;
+  // Sleep deprivation cuts morning willpower cap sharply (anti-cheat #1: Sleepless Zombie)
+  const sleepFactor = clamp(sleepLastNightHours / 7.5, 0.35, 1.05);
+  const burnoutFactor = burnout >= 70 ? 0.55 : 1 - (burnout / 100) * 0.25;
+  const comaFactor = cnsComa ? 0.28 : 1.0;
+  return clamp(baseCap * sleepFactor * burnoutFactor * comaFactor, 8, 95);
+}
+
+export function computeFocusEfficiency(state: SimState, action: ActionId, config: PhysicsConfig): number {
+  // Anti-cheat #1: Sleepless Zombie — sleep < 7.5h slashes assimilation
+  const sleepMult =
+    state.sleepLastNightHours < 5.0
+      ? 0.25 + (state.sleepLastNightHours / 5.0) * 0.2
+      : clamp(0.45 + ((state.sleepLastNightHours - 5.0) / 2.8) * 0.55, 0.45, 1.05);
+
+  const energyMult = state.energy < 20 ? 0.4 : clamp(0.55 + (state.energy / 100) * 0.5, 0.55, 1.05);
+
+  // Anti-cheat #2: Startup Friction — first 15m of deep work/practice is 0.65x, slots 2-4 hit flow 1.15x
+  let blockMult = 1.0;
+  if (action === ActionId.PRACTICE_DEEP || action === ActionId.WORK_DEEP) {
+    const isContinuation = state.lastAction === action;
+    const slotNum = isContinuation ? state.consecutiveSameAction + 1 : 1;
+    if (slotNum === 1) {
+      blockMult = config.startupFrictionEfficiency;
+      // 10s/20s Pulse warm-up synergy softens startup penalty
+      if (action === ActionId.PRACTICE_DEEP && state.pulseWarmupTicks > 0) {
+        blockMult = Math.min(1.0, blockMult + 0.22);
+      }
+    } else if (slotNum >= 2 && slotNum <= 4) {
+      blockMult = config.flowPeakEfficiency;
+    } else if (slotNum <= 6) {
+      blockMult = 1.0;
+    } else {
+      blockMult = 0.72; // diminishing returns after 90+ min straight
+    }
+  }
+
+  // Cognitive saturation: brain assimilation drops steeply past physiological daily practice capacity
+  // While hooked on YouTube (high dopamineHabit) & weak practice habit, capacity is only ~0.7–1.1h/day
+  let satMult = 1.0;
+  if (action === ActionId.PRACTICE_DEEP) {
+    const dailySweetSpot = clamp(1.1 + state.habit * 2.5 - state.dopamineHabit * 0.55, 0.55, 3.7);
+    if (state.practiceTodayHours > dailySweetSpot) {
+      satMult = clamp(1 - (state.practiceTodayHours - dailySweetSpot) * 0.42, 0.22, 1.0);
+    }
+  }
+
+  // Anti-cheat #3: Obligation Debt freezes practice assimilation above critical anxiety threshold
+  let debtMult = 1.0;
+  if (
+    (action === ActionId.PRACTICE_DEEP || action === ActionId.PULSE_WORK || action === ActionId.PULSE_CHORES) &&
+    state.obligationDebt > 55
+  ) {
+    debtMult = clamp(1 - (state.obligationDebt - 55) / 55, 0.2, 1.0);
+  }
+
+  return clamp(sleepMult * energyMult * blockMult * satMult * debtMult, 0.15, 1.25);
+}
+
+/**
+ * Computes RimWorld-style mental stability (0..100) and break risk thresholds.
+ * Minor Break tick: 42%, Major Break tick: 25%, Extreme Break tick: 12%.
+ */
+export function computeStability(state: SimState): {
+  stability: number;
+  minorThreshold: number;
+  majorThreshold: number;
+  extremeThreshold: number;
+} {
+  const pressure = state.resistance * 0.58 + state.craving * 0.48 + state.burnout * 0.22;
+  const buffer = state.dailyWill * 0.82 + (state.cnsComa ? 0 : state.macroWill * 0.16);
+  const stability = clamp(50 + buffer - pressure, 0, 100);
+  return {
+    stability,
+    minorThreshold: 42,
+    majorThreshold: 25,
+    extremeThreshold: 12,
+  };
+}
+
+export function createInitialState(
+  config: PhysicsConfig = DEFAULT_PHYSICS_CONFIG,
+  options?: {
+    initialHabit?: number;
+    initialDopamineHabit?: number;
+    initialMacroWill?: number;
+    initialPracticeHours?: number;
+    startHour?: number;
+  }
+): SimState {
+  const initialHabit = options?.initialHabit ?? 0.08;
+  const initialDopamineHabit = options?.initialDopamineHabit ?? 0.88;
+  const initialMacroWill = options?.initialMacroWill ?? 100;
+  const startTick = Math.round(((options?.startHour ?? 9) % 24) * 4);
+  const dailyWillCap = computeDailyWillCap(initialHabit, false, 8.5, 8, config, initialDopamineHabit);
+  const initialCraving = clamp(8 + initialDopamineHabit * 30, 8, 55);
+  return {
+    day: 1,
+    tickInDay: startTick,
+    energy: 86,
+    dailyWill: dailyWillCap,
+    dailyWillCap,
+    macroWill: initialMacroWill,
+    cnsComa: initialMacroWill < config.comaEnterThreshold,
+    resistance: 8,
+    craving: initialCraving,
+    habit: initialHabit,
+    dopamineHabit: initialDopamineHabit,
+    burnout: 8,
+    pulseFreshness: 1.0,
+    workTodayHours: 0,
+    practiceTodayHours: 0,
+    choresTodayHours: 0,
+    dopamineTodayHours: 0,
+    sleepTodayHours: 0,
+    sleepLastNightHours: 8.5,
+    sleepCurrentBlockHours: 0,
+    obligationDebt: 0,
+    choresDebt: 0,
+    totalPracticeHours: options?.initialPracticeHours ?? 34.82,
+    streakDays: 0,
+    bestStreakDays: 3,
+    streakShields: 1,
+    lastAction: ActionId.SLEEP,
+    consecutiveSameAction: 0,
+    pulseWarmupTicks: 0,
+    breakType: 'NONE',
+    breakTicksRemaining: 0,
+    breaksToday: 0,
+    totalBreaks: 0,
+    overdraftToday: 0,
+    todaySchedule: new Array<ActionId | null>(TICKS_PER_DAY).fill(null),
+    todayBreakFlags: new Array<boolean>(TICKS_PER_DAY).fill(false),
+  };
+}
+
+/**
+ * Valid action mask for MaskablePPO (boolean[9]).
+ * Prevents invalid moves (e.g., sleeping at full energy or acting during an active mental break).
+ */
+export function getActionMask(state: SimState, config: PhysicsConfig): boolean[] {
+  const mask = new Array<boolean>(NUM_ACTIONS).fill(true);
+
+  if (!config.enablePulseActions) {
+    mask[ActionId.PULSE_WORK] = false;
+    mask[ActionId.PULSE_CHORES] = false;
+  }
+
+  // During a forced mental break, environment takes control
+  if (state.breakTicksRemaining > 0) {
+    mask.fill(false);
+    if (state.breakType === 'EXTREME') {
+      mask[ActionId.CLEAN_REST] = true;
+      mask[ActionId.CHORES] = true;
+      mask[ActionId.SLEEP] = state.energy < 80;
+    } else {
+      mask[ActionId.CHEAP_DOPAMINE] = true;
+    }
+    return mask;
+  }
+
+  // Cannot sleep when rested or already hit physiological daily sleep cap (prevents polyphasic nap-farming!)
+  const continuingSleep = state.lastAction === ActionId.SLEEP && state.sleepCurrentBlockHours < 9.5;
+  if (state.sleepTodayHours >= 9.5 || (state.energy > 45 && !continuingSleep)) {
+    mask[ActionId.SLEEP] = false;
+  }
+
+  // Exhaustion forces sleep
+  if (state.energy <= 6) {
+    mask.fill(false);
+    mask[ActionId.SLEEP] = true;
+    return mask;
+  }
+
+  // Don't allow redundant chores if daily chores already satisfied (+0.35h buffer)
+  if (state.choresTodayHours >= config.dailyChoresTargetHours + 0.35) {
+    mask[ActionId.CHORES] = false;
+    mask[ActionId.PULSE_CHORES] = false;
+  }
+
+  // Spread meals/cooking naturally across the day: max 1h (4 ticks) continuous chores/meal block
+  const inChoresBlock = state.lastAction === ActionId.CHORES || state.lastAction === ActionId.PULSE_CHORES;
+  if (inChoresBlock && state.consecutiveSameAction >= 4) {
+    mask[ActionId.CHORES] = false;
+    mask[ActionId.PULSE_CHORES] = false;
+  }
+
+  // Strict daily work cap: exactly dailyWorkTargetHours (e.g. 3.0h) — no extra work exists once quota is met
+  if (state.workTodayHours >= config.dailyWorkTargetHours - 0.001) {
+    mask[ActionId.WORK_DEEP] = false;
+    mask[ActionId.WORK_SHALLOW] = false;
+    mask[ActionId.PULSE_WORK] = false;
+  }
+
+  // Safety guard: ensure at least one action is unmasked
+  if (!mask.some(Boolean)) {
+    mask[ActionId.CLEAN_REST] = true;
+  }
+  return mask;
+}
+
+/**
+ * 22-dimensional normalized observation vector shared 1:1 with Python MaskablePPO.
+ */
+export function encodeObservation(state: SimState, config: PhysicsConfig, dna: CalibratedDNA): Float32Array {
+  const obs = new Float32Array(OBS_DIM);
+  const hourFloat = (state.tickInDay / TICKS_PER_DAY) * 24;
+  const hourIdx = Math.floor(hourFloat) % 24;
+  const angle = (hourFloat / 24) * Math.PI * 2;
+
+  obs[0] = Math.sin(angle);
+  obs[1] = Math.cos(angle);
+  obs[2] = state.energy / 100;
+  obs[3] = state.dailyWill / 100;
+  obs[4] = state.dailyWillCap / 100;
+  obs[5] = state.macroWill / 100;
+  obs[6] = state.cnsComa ? 1 : 0;
+  obs[7] = state.resistance / 100;
+  obs[8] = state.craving / 100;
+  obs[9] = state.habit;
+  obs[10] = state.burnout / 100;
+  obs[11] = state.pulseFreshness;
+  obs[12] = clamp(state.workTodayHours / Math.max(0.5, config.dailyWorkTargetHours), 0, 1.5) / 1.5;
+  obs[13] = clamp(state.practiceTodayHours / 4.0, 0, 1.5) / 1.5;
+  obs[14] = clamp(state.choresTodayHours / Math.max(0.5, config.dailyChoresTargetHours), 0, 1.5) / 1.5;
+  obs[15] = clamp(state.sleepLastNightHours / 10.0, 0, 1.2) / 1.2;
+  obs[16] = state.obligationDebt / 100;
+  obs[17] = state.choresDebt / 100;
+  obs[18] = clamp(state.consecutiveSameAction / 12, 0, 1);
+  obs[19] = (dna.vulnerabilityByHour[hourIdx] - 0.5) / 1.5;
+  obs[20] = state.pulseWarmupTicks > 0 ? 1 : 0;
+  obs[21] = state.breakTicksRemaining > 0 ? 1 : 0;
+  obs[22] = state.dopamineHabit;
+  return obs;
+}
+
+function drainWillpower(
+  state: SimState,
+  cost: number,
+  config: PhysicsConfig
+): { overdraft: number } {
+  if (cost <= 0) return { overdraft: 0 };
+  if (state.dailyWill >= cost) {
+    state.dailyWill -= cost;
+    return { overdraft: 0 };
+  }
+  const excess = cost - state.dailyWill;
+  state.dailyWill = 0;
+  // Credit valve into Macro Willpower tank with steep penalty (2.2x)
+  const macroCost = excess * config.overdraftMultiplier * 0.42;
+  state.macroWill = clamp(state.macroWill - macroCost, 0, 100);
+  state.burnout = clamp(state.burnout + excess * 0.35, 0, 100);
+  state.overdraftToday += excess;
+  if (state.macroWill < config.comaEnterThreshold) {
+    state.cnsComa = true;
+  }
+  return { overdraft: excess };
+}
+
+/**
+ * Advances the digital twin simulation by one 15-minute tick.
+ */
+export function stepEnvironment(
+  prevState: SimState,
+  requestedAction: ActionId,
+  config: PhysicsConfig,
+  dna: CalibratedDNA,
+  rng: RngFn,
+  mutateInPlace = false
+): StepResult {
+  const s: SimState = mutateInPlace
+    ? prevState
+    : {
+        ...prevState,
+        todaySchedule: [...prevState.todaySchedule],
+        todayBreakFlags: [...prevState.todayBreakFlags],
+      };
+
+  const hour = Math.floor((s.tickInDay / TICKS_PER_DAY) * 24) % 24;
+  const vuln = dna.vulnerabilityByHour[hour] ?? 1.0;
+
+  let effectiveAction = requestedAction;
+  let breakTriggered: MentalBreakType = 'NONE';
+  let inBreak = s.breakTicksRemaining > 0;
+
+  // Enforce active mental break
+  if (inBreak) {
+    if (s.breakType === 'EXTREME') {
+      if (
+        effectiveAction !== ActionId.CLEAN_REST &&
+        effectiveAction !== ActionId.CHORES &&
+        effectiveAction !== ActionId.SLEEP
+      ) {
+        effectiveAction = s.energy < 35 ? ActionId.SLEEP : ActionId.CLEAN_REST;
+      }
+    } else {
+      effectiveAction = ActionId.CHEAP_DOPAMINE;
+    }
+    s.breakTicksRemaining = Math.max(0, s.breakTicksRemaining - 1);
+    if (s.breakTicksRemaining === 0) {
+      s.breakType = 'NONE';
+    }
+  } else {
+    // Check if pushing a demanding task triggers a RimWorld Mental Break
+    const isDemanding =
+      effectiveAction === ActionId.PRACTICE_DEEP ||
+      effectiveAction === ActionId.WORK_DEEP ||
+      effectiveAction === ActionId.WORK_SHALLOW;
+
+    if (isDemanding) {
+      const { stability, minorThreshold, majorThreshold, extremeThreshold } = computeStability(s);
+
+      if (s.burnout >= 72 && s.obligationDebt >= 45 && stability < extremeThreshold + 10) {
+        if (rng() < 0.35) {
+          breakTriggered = 'EXTREME';
+          s.breakType = 'EXTREME';
+          s.breakTicksRemaining = Math.max(8, TICKS_PER_DAY - s.tickInDay - 1);
+          effectiveAction = ActionId.CLEAN_REST;
+          s.breaksToday++;
+          s.totalBreaks++;
+          inBreak = true;
+        }
+      } else if (stability < majorThreshold) {
+        const majorProb = clamp(((majorThreshold - stability) / majorThreshold) * 0.42 * vuln, 0.05, 0.78);
+        if (rng() < majorProb) {
+          breakTriggered = 'MAJOR';
+          s.breakType = 'MAJOR';
+          const baseTicks =
+            hour >= 6 && hour < 13
+              ? dna.bingeProfileTicks.morning
+              : hour >= 13 && hour < 21
+                ? dna.bingeProfileTicks.day
+                : dna.bingeProfileTicks.night;
+          const jitter = Math.round((rng() - 0.5) * 4);
+          s.breakTicksRemaining = clamp(baseTicks + jitter, 5, 16);
+          effectiveAction = ActionId.CHEAP_DOPAMINE;
+          s.breaksToday++;
+          s.totalBreaks++;
+          inBreak = true;
+        }
+      } else if (stability < minorThreshold) {
+        const minorProb = clamp(((minorThreshold - stability) / minorThreshold) * 0.24 * vuln, 0.02, 0.4);
+        if (rng() < minorProb) {
+          breakTriggered = 'MINOR';
+          s.breakType = 'MINOR';
+          s.breakTicksRemaining = 2 + Math.floor(rng() * 3); // 30-60 min
+          effectiveAction = ActionId.CHEAP_DOPAMINE;
+          s.breaksToday++;
+          s.totalBreaks++;
+          inBreak = true;
+        }
+      }
+    }
+  }
+
+  // Transition friction from previous activity category
+  const prevCat = actionToLogCategory(s.lastAction);
+  const nextCat = actionToLogCategory(effectiveAction);
+  const isSwitch = s.lastAction !== effectiveAction;
+  const transitionMult = isSwitch ? (dna.transitionFriction[prevCat]?.[nextCat] ?? 1.0) : 1.0;
+
+  const focusEff = computeFocusEfficiency(s, effectiveAction, config);
+  const habitDiscount = 1 - s.habit * 0.48; // Max -48% willpower cost at peak Habit (never free)
+  const dopamineDrag = 1 + s.dopamineHabit * 0.55; // Strong YouTube habit adds up to +55% resistance & willpower tax
+  const sleepStressMult = s.sleepLastNightHours < 5.5 ? 2.1 : s.sleepLastNightHours < 7.0 ? 1.35 : 1.0;
+
+  // Persistent YouTube addiction creates background withdrawal craving while awake and off-YouTube
+  if (effectiveAction !== ActionId.SLEEP && effectiveAction !== ActionId.CHEAP_DOPAMINE && s.dopamineHabit > 0.02) {
+    s.craving = clamp(s.craving + s.dopamineHabit * 0.85 * vuln, 0, 100);
+  }
+
+  let practiceGained = 0;
+  let workGained = 0;
+  let choresGained = 0;
+  let reward = 0;
+
+  // Track consecutive slots
+  if (effectiveAction === s.lastAction) {
+    s.consecutiveSameAction++;
+  } else {
+    s.consecutiveSameAction = 1;
+  }
+
+  // Decay pulse warm-up window unless refreshed below
+  if (s.pulseWarmupTicks > 0 && effectiveAction !== ActionId.PULSE_WORK) {
+    s.pulseWarmupTicks--;
+  }
+
+  // Recover pulse freshness when NOT using pulse actions
+  if (effectiveAction !== ActionId.PULSE_WORK && effectiveAction !== ActionId.PULSE_CHORES) {
+    s.pulseFreshness = clamp(s.pulseFreshness + config.pulseHabituationRecover, 0.15, 1.0);
+  }
+
+  // Execute action physics
+  switch (effectiveAction) {
+    case ActionId.SLEEP: {
+      // Circadian window bonus near user's calibrated bedtime (+8h window)
+      const distFromBed = Math.min(
+        Math.abs(hour - dna.preferredSleepStartHour),
+        24 - Math.abs(hour - dna.preferredSleepStartHour)
+      );
+      const circadianBonus = distFromBed <= 5 ? 1.15 : 0.78;
+      // Diminishing returns for oversleeping >9.5h
+      const overSleepMult = s.sleepTodayHours > 9.5 ? 0.35 : 1.0;
+      s.energy = clamp(s.energy + 3.1 * circadianBonus * overSleepMult, 0, 100);
+      s.resistance = clamp(s.resistance - 2.6, 0, 100);
+      s.craving = clamp(s.craving - 1.4, 0, 100);
+      s.sleepCurrentBlockHours += 0.25;
+      s.sleepTodayHours += 0.25;
+      // Daily willpower ONLY refills once per 24h overnight — sleeping mid-day cannot farm infinite willpower!
+      const targetSleep = clamp(dna.avgSleepHours, 7.5, 9.5);
+      if (s.sleepTodayHours <= targetSleep) {
+        reward += 0.03;
+      } else {
+        reward -= 0.14; // discourage oversleeping past physiological need
+      }
+      break;
+    }
+
+    case ActionId.WORK_DEEP: {
+      s.energy = clamp(s.energy - 1.55, 0, 100);
+      const willCost = (isSwitch ? 3.5 * transitionMult : 2.1) * (s.cnsComa ? 1.35 : 1.0);
+      const { overdraft } = drainWillpower(s, willCost, config);
+      const runFactor = 1 + Math.max(0, s.consecutiveSameAction - 3) * 0.24;
+      s.resistance = clamp(s.resistance + 3.1 * runFactor * sleepStressMult * vuln, 0, 100);
+      s.craving = clamp(s.craving + 1.3 * vuln, 0, 100);
+
+      const remainingWork = Math.max(0, config.dailyWorkTargetHours - s.workTodayHours);
+      workGained = Math.min(0.25 * focusEff, remainingWork);
+      s.workTodayHours = Math.min(config.dailyWorkTargetHours, s.workTodayHours + workGained);
+
+      reward += workGained * 5.0 - overdraft * 0.16;
+      break;
+    }
+
+    case ActionId.WORK_SHALLOW: {
+      s.energy = clamp(s.energy - 1.25, 0, 100);
+      const willCost = (isSwitch ? 2.3 * transitionMult : 1.35) * (s.cnsComa ? 1.25 : 1.0);
+      const { overdraft } = drainWillpower(s, willCost, config);
+      s.resistance = clamp(s.resistance + 1.95 * sleepStressMult * vuln, 0, 100);
+      s.craving = clamp(s.craving + 1.2 * vuln, 0, 100);
+
+      const remainingWork = Math.max(0, config.dailyWorkTargetHours - s.workTodayHours);
+      workGained = Math.min(0.25 * 0.85 * clamp(focusEff + 0.1, 0.3, 1.05), remainingWork);
+      s.workTodayHours = Math.min(config.dailyWorkTargetHours, s.workTodayHours + workGained);
+
+      reward += workGained * 4.7 - overdraft * 0.14;
+      break;
+    }
+
+    case ActionId.PRACTICE_DEEP: {
+      s.energy = clamp(s.energy - 1.5, 0, 100);
+      const warmupFactor = s.pulseWarmupTicks > 0 ? 1 - config.pulseWarmupDiscount : 1.0;
+      const dailySweetSpot = clamp(1.1 + s.habit * 2.5 - s.dopamineHabit * 0.55, 0.55, 3.7);
+      const satLoad = 1 + Math.max(0, s.practiceTodayHours - dailySweetSpot) * 1.45;
+      const entryCost = isSwitch ? 5.6 * transitionMult * warmupFactor : 3.8;
+      const willCost = entryCost * habitDiscount * dopamineDrag * satLoad;
+      const { overdraft } = drainWillpower(s, willCost, config);
+
+      const streakPush = Math.pow(1.18, Math.min(10, s.consecutiveSameAction));
+      const resGain = 3.9 * streakPush * habitDiscount * dopamineDrag * satLoad * sleepStressMult * vuln * warmupFactor;
+      s.resistance = clamp(s.resistance + resGain, 0, 100);
+      s.craving = clamp(s.craving + 1.9 * habitDiscount * dopamineDrag * satLoad * vuln, 0, 100);
+
+      practiceGained = 0.25 * focusEff;
+      s.practiceTodayHours += practiceGained;
+      s.totalPracticeHours += practiceGained;
+
+      reward += practiceGained * 6.5;
+      reward -= overdraft * 0.28;
+      break;
+    }
+
+    case ActionId.PULSE_WORK: {
+      // 10s practice / 20s shallow work piggyback — strictly capped by remaining daily work!
+      s.energy = clamp(s.energy - 1.25, 0, 100);
+      const pulseDrag = 1 + s.dopamineHabit * 0.35;
+      const willCost = ((isSwitch ? 2.2 * transitionMult : 1.45) * config.pulseWillCostFactor + 0.95) * pulseDrag;
+      const { overdraft } = drainWillpower(s, willCost, config);
+
+      const habituationStress = s.pulseFreshness < 0.35 ? 2.1 : 1.0;
+      s.resistance = clamp(s.resistance + 1.55 * habituationStress * pulseDrag * sleepStressMult * vuln, 0, 100);
+      s.craving = clamp(s.craving + 1.05 * vuln, 0, 100);
+
+      const remainingWork = Math.max(0, config.dailyWorkTargetHours - s.workTodayHours);
+      const rawWork = 0.25 * config.pulseWorkRate * clamp(focusEff + 0.1, 0.35, 1.05);
+      workGained = Math.min(rawWork, remainingWork);
+      const workRatio = rawWork > 0.0001 ? workGained / rawWork : 0;
+
+      const effFresh = s.pulseFreshness;
+      const detoxFactor = 0.7 + 0.3 * (1 - s.dopamineHabit);
+      practiceGained =
+        0.25 * config.pulsePracticeRate * effFresh * detoxFactor * clamp(focusEff + 0.15, 0.35, 1.1) * workRatio;
+
+      s.workTodayHours = Math.min(config.dailyWorkTargetHours, s.workTodayHours + workGained);
+      s.practiceTodayHours += practiceGained;
+      s.totalPracticeHours += practiceGained;
+      s.pulseFreshness = clamp(s.pulseFreshness - config.pulseHabituationDecay, 0.15, 1.0);
+      if (workGained > 0.001) {
+        s.pulseWarmupTicks = 3; // Next 45m gets -30% entry friction into deep practice
+      }
+
+      reward += workGained * 4.6 + practiceGained * 6.4 - overdraft * 0.2;
+      break;
+    }
+
+    case ActionId.PULSE_CHORES: {
+      s.energy = clamp(s.energy - 0.55, 0, 100);
+      const { overdraft } = drainWillpower(s, 0.65, config);
+      s.resistance = clamp(s.resistance + 0.55, 0, 100);
+      s.craving = clamp(s.craving - 0.4, 0, 100);
+
+      choresGained = 0.25 * 0.9;
+      practiceGained = 0.25 * 0.22 * s.pulseFreshness;
+      s.choresTodayHours += choresGained;
+      s.practiceTodayHours += practiceGained;
+      s.totalPracticeHours += practiceGained;
+      s.pulseFreshness = clamp(s.pulseFreshness - config.pulseHabituationDecay * 0.85, 0.15, 1.0);
+      s.pulseWarmupTicks = Math.max(s.pulseWarmupTicks, 2);
+
+      if (s.choresTodayHours <= config.dailyChoresTargetHours + 0.25) {
+        reward += choresGained * 2.8;
+      }
+      reward += practiceGained * 6.0;
+      reward -= overdraft * 0.12;
+      break;
+    }
+
+    case ActionId.CHORES: {
+      s.energy = clamp(s.energy - 0.35, 0, 100);
+      s.resistance = clamp(s.resistance - 2.4, 0, 100);
+      s.craving = clamp(s.craving - 1.3, 0, 100);
+      s.choresDebt = clamp(s.choresDebt - 6, 0, 100);
+      choresGained = 0.25;
+      s.choresTodayHours += choresGained;
+      if (s.choresTodayHours <= config.dailyChoresTargetHours + 0.25) {
+        reward += choresGained * 2.9;
+      } else {
+        reward -= 0.15;
+      }
+      break;
+    }
+
+    case ActionId.CLEAN_REST: {
+      // Walk, tea, quiet music, massage — clears resistance/craving and heals CNS;
+      // does NOT endlessly refill the daily willpower tank (only tiny relief up to 30% of cap)
+      s.energy = clamp(s.energy - 0.5, 0, 100);
+      const debtBlock = s.obligationDebt > 50 ? 0.45 : 1.0;
+      const restCeiling = s.dailyWillCap * 0.3;
+      if (s.dailyWill < restCeiling) {
+        s.dailyWill = Math.min(restCeiling, s.dailyWill + 0.45 * debtBlock);
+      }
+      s.resistance = clamp(s.resistance - 11.0, 0, 100);
+      s.craving = clamp(s.craving - 6.4, 0, 100);
+      s.burnout = clamp(s.burnout - 1.1, 0, 100);
+      s.macroWill = clamp(s.macroWill + 0.35 * debtBlock, 0, 100);
+      if (s.cnsComa && s.macroWill >= config.comaExitThreshold) {
+        s.cnsComa = false;
+      }
+      reward += 0.06;
+      break;
+    }
+
+    case ActionId.CHEAP_DOPAMINE: {
+      // YouTube / Games: does NOT restore willpower; triggers First Chip Effect & reinforces addiction!
+      s.energy = clamp(s.energy - 0.95, 0, 100);
+      s.dopamineTodayHours += 0.25;
+      s.resistance = clamp(s.resistance - 4.0, 0, 100);
+      if (isSwitch) {
+        s.craving = clamp(s.craving + config.firstChipCravingSpike * 0.75, 0, 100);
+      } else {
+        s.craving = clamp(s.craving + 4.5, 0, 100);
+      }
+      // Voluntary cheap dopamine risks trapping the pawn into a binge
+      if (!inBreak && rng() < 0.28 * vuln) {
+        s.breakType = 'MINOR';
+        s.breakTicksRemaining = 2 + Math.floor(rng() * 3);
+        s.breaksToday++;
+        s.totalBreaks++;
+      }
+      reward -= 0.45;
+      break;
+    }
+  }
+
+  // Record in today's 96-slot timeline
+  s.todaySchedule[s.tickInDay] = effectiveAction;
+  s.todayBreakFlags[s.tickInDay] = inBreak || breakTriggered !== 'NONE';
+
+  // Penalty for triggering a new mental break
+  if (breakTriggered === 'MINOR') reward -= 1.6;
+  if (breakTriggered === 'MAJOR') reward -= 4.2;
+  if (breakTriggered === 'EXTREME') reward -= 8.0;
+
+  // Reset sleep block counter once awake
+  if (effectiveAction !== ActionId.SLEEP && s.sleepCurrentBlockHours > 0) {
+    if (s.sleepCurrentBlockHours >= 2.5) {
+      s.sleepLastNightHours = s.sleepCurrentBlockHours;
+    }
+    s.sleepCurrentBlockHours = 0;
+  }
+
+  s.lastAction = effectiveAction;
+  s.tickInDay++;
+
+  // End-of-day rollover (every 96 ticks = 24 hours)
+  let dayEnded = false;
+  if (s.tickInDay >= TICKS_PER_DAY) {
+    dayEnded = true;
+    s.tickInDay = 0;
+    s.day++;
+
+    // Count total sleep today if currently mid-sleep
+    const sleepTicksToday = s.todaySchedule.filter((a) => a === ActionId.SLEEP).length;
+    s.sleepLastNightHours = clamp(sleepTicksToday * 0.25, 0, 14);
+
+    // 1. Work obligation check (Anti-Cheat #3 — strict daily work target, e.g. 3.0h)
+    const workShortfall = Math.max(0, config.dailyWorkTargetHours - s.workTodayHours);
+    if (workShortfall > 0.15) {
+      s.obligationDebt = clamp(s.obligationDebt + workShortfall * 18, 0, 100);
+      reward -= workShortfall * 4.0;
+    } else {
+      s.obligationDebt = clamp(s.obligationDebt - 22, 0, 100);
+      reward += 3.5;
+    }
+
+    // 2. Chores / Food / Groceries check
+    const choresShortfall = Math.max(0, config.dailyChoresTargetHours - s.choresTodayHours);
+    if (choresShortfall > 0.35) {
+      s.choresDebt = clamp(s.choresDebt + choresShortfall * 15, 0, 100);
+      reward -= choresShortfall * 1.6;
+    } else {
+      s.choresDebt = clamp(s.choresDebt - 18, 0, 100);
+      reward += 1.0;
+    }
+
+    // 3. Sleep hygiene aligned to user's calibrated baseline (e.g. ~8.0–9.5h for 9.1h CSV norm)
+    const minHealthySleep = clamp(dna.avgSleepHours - 1.3, 7.0, 8.0);
+    const maxHealthySleep = clamp(dna.avgSleepHours + 0.6, 9.0, 9.75);
+    if (s.sleepLastNightHours < minHealthySleep) {
+      s.burnout = clamp(s.burnout + (minHealthySleep - s.sleepLastNightHours) * 4.5, 0, 100);
+      reward -= (minHealthySleep - s.sleepLastNightHours) * 2.3;
+    } else if (s.sleepLastNightHours >= minHealthySleep + 0.25 && s.sleepLastNightHours <= maxHealthySleep) {
+      reward += 2.3;
+    }
+
+    // 4. Adaptive daily practice norm (gentler while weaning off YouTube habit, scales up once detoxed!)
+    const adaptiveDailyNorm = s.cnsComa
+      ? 0.4
+      : clamp(0.65 + s.habit * 1.8 - s.dopamineHabit * 0.25, 0.45, 2.5);
+    if (s.practiceTodayHours >= adaptiveDailyNorm) {
+      s.streakDays++;
+      s.bestStreakDays = Math.max(s.bestStreakDays, s.streakDays);
+      // Earn streak shield every 7 clean days (max 3)
+      if (s.streakDays % 7 === 0 && s.streakShields < 3) {
+        s.streakShields++;
+      }
+      // Practice habit grows slower while strong YouTube habit competes for dopamine pathways
+      const habitGain = (s.breaksToday === 0 ? 0.022 : 0.01) * (1 - s.dopamineHabit * 0.45);
+      s.habit = clamp(s.habit + habitGain * (1 - s.habit * 0.45), 0, 1);
+      reward += 2.2 + Math.min(2.5, s.streakDays * 0.12);
+    } else if (s.practiceTodayHours >= 0.3 && s.streakShields > 0) {
+      // Streak Shield absorbs a bad day!
+      s.streakShields--;
+      s.habit = clamp(s.habit + 0.004, 0, 1);
+    } else {
+      s.streakDays = 0;
+      const decay = 1 - Math.pow(0.5, 1 / Math.max(5, config.habitHalfLifeDays));
+      s.habit = clamp(s.habit * (1 - decay), 0, 1);
+    }
+
+    // 4b. YouTube / Cheap Dopamine Habit Detox (takes ~35 clean days to wean off from 88% -> <5%)
+    if (s.dopamineTodayHours <= 0.01) {
+      const prevDopa = s.dopamineHabit;
+      s.dopamineHabit = clamp(s.dopamineHabit - 0.024, 0, 1);
+      if (prevDopa > 0.05) {
+        reward += prevDopa * 2.2; // reward investing clean days into breaking YouTube addiction
+      }
+    } else if (s.dopamineTodayHours <= 0.75) {
+      s.dopamineHabit = clamp(s.dopamineHabit - 0.008, 0, 1);
+    } else {
+      // Heavy YouTube binge reinforces the addiction back upward
+      s.dopamineHabit = clamp(s.dopamineHabit + (s.dopamineTodayHours - 0.75) * 0.022, 0, 1);
+      reward -= (s.dopamineTodayHours - 0.75) * 0.8;
+    }
+
+    // 5. Overnight Dual-Tank Regeneration & Coma Hysteresis
+    if (s.overdraftToday < 1.0 && s.sleepLastNightHours >= 7.0) {
+      // Calm night with no overdraft heals Macro Willpower tank (~5-7% per restful day)
+      const heal = s.cnsComa ? 6.5 : 5.0;
+      s.macroWill = clamp(s.macroWill + heal, 0, 100);
+      s.burnout = clamp(s.burnout - 5.5, 0, 100);
+    } else if (s.overdraftToday > 5.0) {
+      reward -= s.overdraftToday * 0.3;
+    }
+
+    if (s.macroWill < config.comaEnterThreshold) {
+      s.cnsComa = true;
+      reward -= 4.5;
+    } else if (s.cnsComa && s.macroWill >= config.comaExitThreshold) {
+      s.cnsComa = false;
+      reward += 2.5;
+    }
+
+    // Morning recharge of Daily Willpower tank (shaped by both Practice Habit and YouTube Habit)
+    s.dailyWillCap = computeDailyWillCap(
+      s.habit,
+      s.cnsComa,
+      s.sleepLastNightHours,
+      s.burnout,
+      config,
+      s.dopamineHabit
+    );
+    s.dailyWill = s.dailyWillCap;
+    s.resistance = clamp(s.resistance * 0.35, 0, 100);
+    // Morning craving floor stays elevated while YouTube habit is strong, drops as detox succeeds
+    s.craving = clamp(s.craving * 0.45 + 6 + s.dopamineHabit * 28 + (s.cnsComa ? 14 : 0), 0, 100);
+
+    // Reset daily accumulators
+    s.workTodayHours = 0;
+    s.practiceTodayHours = 0;
+    s.choresTodayHours = 0;
+    s.dopamineTodayHours = 0;
+    s.sleepTodayHours = 0;
+    s.breaksToday = 0;
+    s.overdraftToday = 0;
+    if (mutateInPlace) {
+      s.todaySchedule.fill(null);
+      s.todayBreakFlags.fill(false);
+    } else {
+      s.todaySchedule = new Array<ActionId | null>(TICKS_PER_DAY).fill(null);
+      s.todayBreakFlags = new Array<boolean>(TICKS_PER_DAY).fill(false);
+    }
+  }
+
+  const done = s.totalPracticeHours >= config.goalHours;
+  return {
+    state: s,
+    reward,
+    done,
+    effectiveAction,
+    breakTriggered,
+    focusEfficiency: focusEff,
+    practiceGained,
+    workGained,
+    choresGained,
+    dayEnded,
+  };
+}
+
+/**
+ * Replays the user's real November AI Commissar daily hours through our Dual-Tank hydraulics
+ * to prove how the 10.11–12.11 heroic blitz breached the Macro Willpower tank (<20% CNS Coma).
+ */
+export interface NovemberHydraulicsPoint {
+  date: string;
+  actualHours: number;
+  dailyCapHours: number;
+  macroWillPct: number;
+  cnsComa: boolean;
+  phase: 'warmup' | 'blitz' | 'fumes' | 'coma';
+  adaptivePulseHours: number;
+}
+
+export function simulateNovemberHydraulics(config: PhysicsConfig): NovemberHydraulicsPoint[] {
+  // Starts from 100% full Macro Willpower tank on Nov 02 (matches user's real motivation tank curve!)
+  let macroWill = 100;
+  let cnsComa = false;
+  let habit = 0.08;
+  let dopamineHabit = 0.88;
+
+  // Compare against an adaptive detox-first + 10s/20s pulse strategy over the same 28 days
+  let adaptiveMacro = 100;
+  let adaptiveHabit = 0.08;
+  let adaptiveDopa = 0.88;
+
+  return NOVEMBER_COMMISSAR_DATA.map((d) => {
+    const safeDailyPracticeHours = cnsComa
+      ? 0.35
+      : (config.baseWillpowerCap / 38) * (1.25 - dopamineHabit * 0.45 + habit * 1.4);
+    const overdraftHours = Math.max(0, d.actualHours - safeDailyPracticeHours);
+
+    if (overdraftHours > 0) {
+      macroWill = clamp(macroWill - overdraftHours * 13.5 * (config.overdraftMultiplier / 2.2), 0, 100);
+    } else if (d.actualHours <= 0.3) {
+      macroWill = clamp(macroWill + 4.0, 0, 100);
+    } else {
+      macroWill = clamp(macroWill + 1.8, 0, 100);
+      habit = clamp(habit + 0.01, 0, 1);
+      dopamineHabit = clamp(dopamineHabit - 0.01, 0.2, 1);
+    }
+
+    if (macroWill < config.comaEnterThreshold) cnsComa = true;
+    else if (cnsComa && macroWill >= config.comaExitThreshold) cnsComa = false;
+
+    // Adaptive strategy spends the first weeks gently detoxing YouTube while staying inside daily cap
+    const pulseBonus = config.enablePulseActions ? config.pulsePracticeRate * (1.5 + (1 - adaptiveDopa) * 0.8) : 0;
+    const adaptiveDaily = Number(
+      Math.min(
+        3.8,
+        (config.baseWillpowerCap / 38) * (0.95 - adaptiveDopa * 0.3 + adaptiveHabit * 1.6) + pulseBonus
+      ).toFixed(2)
+    );
+    adaptiveDopa = clamp(adaptiveDopa - 0.024, 0, 1);
+    adaptiveHabit = clamp(adaptiveHabit + 0.016, 0, 1);
+    adaptiveMacro = clamp(adaptiveMacro - 0.15, 86, 100);
+
+    return {
+      date: d.date,
+      actualHours: d.actualHours,
+      dailyCapHours: Number(safeDailyPracticeHours.toFixed(2)),
+      macroWillPct: Number(macroWill.toFixed(1)),
+      cnsComa,
+      phase: d.phase,
+      adaptivePulseHours: adaptiveDaily,
+    };
+  });
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Chronos Twin — RL Life Simulator",
+  "description": "Reinforcement learning digital twin simulator for weak willpower physics, dual willpower tanks, 10s/20s pulse practice, and 2,000-hour habit mastery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
