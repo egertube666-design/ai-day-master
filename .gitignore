@@ -1,8 +1,18 @@
+# Dependencies & build outputs
 node_modules/
 build/
 dist/
 coverage/
+
+# Ephemeral browser test & OS artifacts
+.playwright-cli/
 .DS_Store
 *.log
+
+# Environment secrets (keep .env.example tracked)
 .env*
 !.env.example
+
+# Explicitly track all user real-day statistics, 15-min logs, and calibration sessions so they push to Git
+!data/
+!data/**

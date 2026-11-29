@@ -186,6 +186,12 @@ export function computeStability(state: SimState): {
   };
 }
 
+export function computeWakeRelativeVulnerability(hoursAwake: number, dna: CalibratedDNA): number {
+  const csvBaseWake = (dna.preferredSleepStartHour + dna.avgSleepHours) % 24;
+  const mappedHour = Math.floor(((csvBaseWake + Math.max(0, hoursAwake)) % 24 + 24) % 24) % 24;
+  return dna.vulnerabilityByHour[mappedHour] ?? 1.0;
+}
+
 export function createInitialState(
   config: PhysicsConfig = DEFAULT_PHYSICS_CONFIG,
   options?: {
@@ -196,6 +202,10 @@ export function createInitialState(
     initialPracticeHours?: number;
     initialSatiety?: number;
     initialHoursAwake?: number;
+    initialSleepDebtHours?: number;
+    initialRollingSleepHours?: number;
+    initialRollingPracticeHours?: number;
+    initialRollingCleanDayRatio?: number;
     startHour?: number;
     preFillMorningSleep?: { bedHour: number; sleepHours: number };
   }
@@ -222,6 +232,10 @@ export function createInitialState(
   // Morning waking satiety (~68%) decays to <=50% right around CSV median wake-to-first-meal (~1.5h)
   const initialSatiety = clamp(options?.initialSatiety ?? 68, 5, 100);
   const initialHoursAwake = clamp(options?.initialHoursAwake ?? 0, 0, 24);
+  const initialSleepDebtHours = clamp(options?.initialSleepDebtHours ?? 0, 0, 10);
+  const initialRollingSleepHours = clamp(options?.initialRollingSleepHours ?? sleepLastNight, 4, 12);
+  const initialRollingPracticeHours = clamp(options?.initialRollingPracticeHours ?? 0.4, 0, 6);
+  const initialRollingCleanDayRatio = clamp(options?.initialRollingCleanDayRatio ?? (cnsComa ? 0.35 : 0.7), 0, 1);
 
   const todaySchedule = new Array<ActionId | null>(TICKS_PER_DAY).fill(null);
   let preFilledSleepHours = 0;
@@ -245,6 +259,12 @@ export function createInitialState(
     digestionEnergyBuffer: 0,
     digestionDelayTicks: 0,
     hoursAwake: initialHoursAwake,
+    ticksSinceWake: Math.round(initialHoursAwake * 4),
+    sleepDebtHours: initialSleepDebtHours,
+    rollingSleepHours: initialRollingSleepHours,
+    rollingPracticeHours: initialRollingPracticeHours,
+    rollingCleanDayRatio: initialRollingCleanDayRatio,
+    awakeHoursToday: 0,
     mealsToday: 0,
     dailyWill: dailyWillCap,
     dailyWillCap,
@@ -285,11 +305,11 @@ export function createInitialState(
 
 /**
  * Valid action mask for MaskablePPO (boolean[9]).
- * Enforces hard biological & circadian rails calibrated from the user's CSV:
+ * Enforces biological rails with DYNAMIC SCHEDULE-INVARIANT SLEEP:
  * - Eating (CHORES / PULSE_CHORES) locked whenever satiety > 50% (except finishing an active 30m meal)
  * - Starvation guard (satiety <= 18% while awake) forces eating
- * - Night-Owl Circadian Sleep Window (~preferredSleepStartHour [-2.25h..+3.75h], e.g. 01:45–07:45)
- *   and monolithic sleep duration (~8.75h–9.75h for CSV 9.1h mean) with zero afternoon phase drift
+ * - Dynamic Homeostatic Sleep Gate: orients purely by time since waking (hoursAwake), current energy,
+ *   and rolling multi-day sleep debt (sleepDebtHours) — 100% invariant to shifted sleep schedules!
  */
 export function getActionMask(
   state: SimState,
@@ -316,25 +336,21 @@ export function getActionMask(
     return mask;
   }
 
-  // Hard CSV Biological & Circadian Sleep Rails (CSV: bedtime ~04:00, avgSleepHours ~9.1h, awake ~14.2-14.9h)
+  // Dynamic Schedule-Invariant Homeostatic Sleep Parameters (adapts to rolling sleepDebtHours, zero wall-clock lock!)
   const targetSleep = clamp(dna?.avgSleepHours ?? 9.1, 7.5, 9.75);
-  const minSleepCore = clamp(targetSleep - 0.1, 7.5, 9.25);
-  const maxSleepBlock = clamp(targetSleep + 0.65, 8.75, 10.0);
+  const debtAdjust = clamp((state.sleepDebtHours ?? 0) * 0.35, 0, 1.0);
+  const minSleepCore = clamp(targetSleep - 0.1 + debtAdjust * 0.3, 7.5, 9.75);
+  const maxSleepBlock = clamp(targetSleep + 0.65 + debtAdjust * 0.6, 8.75, 10.5);
 
-  const prefBedHour = dna?.preferredSleepStartHour ?? 4;
-  const hourFloat = (state.tickInDay / TICKS_PER_DAY) * 24;
-  const relBedHours = ((hourFloat - prefBedHour + 36) % 24) - 12; // signed circular offset [-12, +12)
-  const inCircadianBedWindow = relBedHours >= -1.0 && relBedHours <= 3.5;
-
-  const idealAwake = clamp(24 - targetSleep, 13.5, 16.5);
-  const minAwakeInBedWindow = clamp(idealAwake - 1.65, 12.0, 14.0);
-  const maxAwakeInBedWindow = clamp(idealAwake + 0.85, 15.0, 16.5);
-  const maxAwakeHard = 17.5;
+  const idealAwake = clamp(24 - targetSleep - debtAdjust * 0.5, 12.5, 16.5);
+  const minAwakeForSleep = clamp(idealAwake - 1.15, 11.5, 14.25);
+  const maxAwakeSoft = clamp(idealAwake + 0.65, 14.5, 16.25);
+  const maxAwakeHard = 17.0;
 
   const inSleepBlock = state.lastAction === ActionId.SLEEP && state.sleepCurrentBlockHours > 0;
   const inMealBlock = state.lastAction === ActionId.CHORES || state.lastAction === ActionId.PULSE_CHORES;
 
-  // 1. Monolithic sleep inertia: once asleep, complete core biological sleep (~8.75h) before waking
+  // 1. Monolithic sleep inertia: once asleep, complete core biological sleep (~9.0h + debt recovery) before waking
   if (inSleepBlock && state.sleepCurrentBlockHours < minSleepCore) {
     mask.fill(false);
     mask[ActionId.SLEEP] = true;
@@ -357,30 +373,28 @@ export function getActionMask(
     return mask;
   }
 
-  // 4. Hard circadian bedtime ceiling or severe exhaustion forces sleep
+  // 4. Homeostatic sleep pressure ceiling or severe exhaustion forces sleep regardless of wall-clock hour
   if (
     !inSleepBlock &&
     (state.energy <= 6 ||
       state.hoursAwake >= maxAwakeHard ||
-      (inCircadianBedWindow && state.hoursAwake >= maxAwakeInBedWindow))
+      (state.hoursAwake >= maxAwakeSoft && state.energy <= 52))
   ) {
     mask.fill(false);
     mask[ActionId.SLEEP] = true;
     return mask;
   }
 
-  // Circadian sleep gate: prevents drifting into afternoon sleep (e.g. 16:00) and caps oversleeping
+  // Dynamic Homeostatic Sleep Gate: prevents early-day sleep farming while letting shifted schedules sleep naturally!
   if (inSleepBlock) {
     if (state.sleepCurrentBlockHours >= maxSleepBlock) {
       mask[ActionId.SLEEP] = false;
     }
   } else {
     const canEnterSleep =
-      state.sleepTodayHours < 10.0 &&
-      ((inCircadianBedWindow &&
-        (state.hoursAwake >= minAwakeInBedWindow || state.energy <= 28 || state.mood < 22)) ||
-        state.hoursAwake >= maxAwakeHard - 0.5 ||
-        state.energy <= 10);
+      state.hoursAwake >= minAwakeForSleep ||
+      (state.hoursAwake >= 9.5 && (state.energy <= 22 || state.mood < 18) && state.sleepTodayHours < 10.0) ||
+      state.energy <= 10;
     if (!canEnterSleep) {
       mask[ActionId.SLEEP] = false;
     }
@@ -405,6 +419,12 @@ export function getActionMask(
     mask[ActionId.PULSE_WORK] = false;
   }
 
+  // CNS Coma Fumes Wall (matches Nov 16–29 CSV paralysis): once the morning coma tank is spent and overdraft >= 3.5,
+  // 30% surface rest relief cannot fund solo deep practice until monolithic sleep recharges the prefrontal tank
+  if (state.cnsComa && state.overdraftToday >= 3.5 && state.dailyWill <= state.dailyWillCap * 0.32) {
+    mask[ActionId.PRACTICE_DEEP] = false;
+  }
+
   // Safety guard: ensure at least one action is unmasked
   if (!mask.some(Boolean)) {
     mask[ActionId.CLEAN_REST] = true;
@@ -413,16 +433,24 @@ export function getActionMask(
 }
 
 /**
- * 26-dimensional normalized observation vector shared 1:1 with Python MaskablePPO.
+ * 30-dimensional SCHEDULE-INVARIANT observation vector shared 1:1 with Python MaskablePPO.
+ * Uses wake-relative biological phase (hoursAwake, ticksSinceWake) + rolling multi-day history
+ * instead of wall-clock hours so sleep-schedule shifts never confuse the agent!
  */
 export function encodeObservation(state: SimState, config: PhysicsConfig, dna: CalibratedDNA): Float32Array {
   const obs = new Float32Array(OBS_DIM);
-  const hourFloat = (state.tickInDay / TICKS_PER_DAY) * 24;
-  const hourIdx = Math.floor(hourFloat) % 24;
-  const angle = (hourFloat / 24) * Math.PI * 2;
+  const targetSleep = clamp(dna.avgSleepHours || 9.1, 7.5, 9.75);
+  const idealAwake = clamp(24 - targetSleep, 13.0, 16.5);
+  const inSleep = state.lastAction === ActionId.SLEEP && state.sleepCurrentBlockHours > 0;
+  // Continuous 0..1 biological cycle phase anchored at wake-up (0.0 = just woke, ~0.62 = bedtime, 0.62..1.0 = sleeping)
+  const bioCycleFrac = inSleep
+    ? 0.62 + 0.38 * clamp(state.sleepCurrentBlockHours / targetSleep, 0, 1)
+    : 0.62 * clamp(state.hoursAwake / idealAwake, 0, 1.25);
+  const bioAngle = bioCycleFrac * Math.PI * 2;
+  const wakeRelVuln = computeWakeRelativeVulnerability(state.hoursAwake, dna);
 
-  obs[0] = Math.sin(angle);
-  obs[1] = Math.cos(angle);
+  obs[0] = Math.sin(bioAngle);
+  obs[1] = Math.cos(bioAngle);
   obs[2] = state.energy / 100;
   obs[3] = state.dailyWill / 100;
   obs[4] = state.dailyWillCap / 100;
@@ -440,13 +468,17 @@ export function encodeObservation(state: SimState, config: PhysicsConfig, dna: C
   obs[16] = state.obligationDebt / 100;
   obs[17] = state.choresDebt / 100;
   obs[18] = clamp(state.consecutiveSameAction / 12, 0, 1);
-  obs[19] = (dna.vulnerabilityByHour[hourIdx] - 0.5) / 1.5;
+  obs[19] = (wakeRelVuln - 0.5) / 1.5;
   obs[20] = state.pulseWarmupTicks > 0 ? 1 : 0;
   obs[21] = state.breakTicksRemaining > 0 ? 1 : 0;
   obs[22] = state.dopamineHabit;
   obs[23] = state.mood / 100;
   obs[24] = state.satiety / 100;
   obs[25] = clamp(state.hoursAwake / 18, 0, 1);
+  obs[26] = clamp((state.ticksSinceWake ?? Math.round(state.hoursAwake * 4)) / 64, 0, 1);
+  obs[27] = clamp((state.sleepDebtHours ?? 0) / 8, 0, 1);
+  obs[28] = clamp((state.rollingSleepHours ?? targetSleep) / 10, 0, 1.2) / 1.2;
+  obs[29] = clamp(state.rollingCleanDayRatio ?? 0.5, 0, 1);
   return obs;
 }
 
@@ -492,8 +524,7 @@ export function stepEnvironment(
         todayBreakFlags: [...prevState.todayBreakFlags],
       };
 
-  const hour = Math.floor((s.tickInDay / TICKS_PER_DAY) * 24) % 24;
-  const vuln = dna.vulnerabilityByHour[hour] ?? 1.0;
+  const vuln = computeWakeRelativeVulnerability(s.hoursAwake, dna);
 
   let effectiveAction = requestedAction;
   let breakTriggered: MentalBreakType = 'NONE';
@@ -542,9 +573,9 @@ export function stepEnvironment(
           breakTriggered = 'MAJOR';
           s.breakType = 'MAJOR';
           const baseTicks =
-            hour >= 6 && hour < 13
+            s.hoursAwake < 4
               ? dna.bingeProfileTicks.morning
-              : hour >= 13 && hour < 21
+              : s.hoursAwake < 11
                 ? dna.bingeProfileTicks.day
                 : dna.bingeProfileTicks.night;
           const jitter = Math.round((rng() - 0.5) * 4);
@@ -658,13 +689,11 @@ export function stepEnvironment(
   // Execute action physics
   switch (effectiveAction) {
     case ActionId.SLEEP: {
-      // Full Night-Owl circadian window bonus across the entire sleep arc [bedHour - 3h .. bedHour + 10h] (e.g. 01:00–14:00)
-      const relBed = ((hour - dna.preferredSleepStartHour + 36) % 24) - 12;
-      const circadianBonus = relBed >= -3 && relBed <= 10 ? 1.15 : 0.78;
-      // Calibrated recovery curve so ~9.0–9.25h solid sleep restores energy back to ~98–100%
-      const targetSleep = clamp(dna.avgSleepHours, 7.5, 9.75);
+      // Schedule-invariant homeostatic sleep recovery: full restorative rate at ANY wall-clock schedule!
+      const homeostaticBonus = s.hoursAwake >= 11.5 || s.sleepCurrentBlockHours > 0 ? 1.15 : 0.85;
+      const targetSleep = clamp(dna.avgSleepHours, 7.5, 9.75) + clamp((s.sleepDebtHours ?? 0) * 0.2, 0, 0.6);
       const overSleepMult = s.sleepCurrentBlockHours > targetSleep + 0.5 ? 0.3 : 1.0;
-      s.energy = clamp(s.energy + 2.35 * circadianBonus * overSleepMult, 0, 100);
+      s.energy = clamp(s.energy + 2.35 * homeostaticBonus * overSleepMult, 0, 100);
       s.resistance = clamp(s.resistance - 2.6, 0, 100);
       s.craving = clamp(s.craving - 1.4, 0, 100);
       // Sleep resets acute sadness / anger back up toward baseline mood!
@@ -674,7 +703,7 @@ export function stepEnvironment(
       s.sleepCurrentBlockHours += 0.25;
       s.sleepTodayHours += 0.25;
       s.hoursAwake = 0;
-      // Restorative sleep up to CSV avgSleepHours (~9.1h -> 9.25h) earns positive recovery credit; oversleeping is penalized
+      s.ticksSinceWake = 0;
       if (s.sleepCurrentBlockHours <= targetSleep + 0.15) {
         reward += 0.16;
       } else {
@@ -741,15 +770,15 @@ export function stepEnvironment(
       s.totalPracticeHours += practiceGained;
 
       reward += practiceGained * 6.5;
-      reward -= overdraft * 0.28;
+      reward -= overdraft * (s.cnsComa ? 0.65 : 0.28);
       break;
     }
 
     case ActionId.PULSE_WORK: {
       // 10s practice / 20s shallow work piggyback — strictly capped by remaining daily work!
       s.energy = clamp(s.energy - 1.65, 0, 100);
-      const pulseDrag = 1 + s.dopamineHabit * 0.35;
-      const willCost = ((isSwitch ? 1.8 * transitionMult : 1.05) * config.pulseWillCostFactor + 0.65) * pulseDrag;
+      const pulseDrag = 1 + s.dopamineHabit * 0.22;
+      const willCost = ((isSwitch ? 1.45 * transitionMult : 0.72) * config.pulseWillCostFactor + 0.2) * pulseDrag;
       const { overdraft } = drainWillpower(s, willCost, config);
 
       const habituationStress = s.pulseFreshness < 0.35 ? 2.1 : 1.0;
@@ -892,18 +921,56 @@ export function stepEnvironment(
   if (breakTriggered === 'MAJOR') reward -= 4.2;
   if (breakTriggered === 'EXTREME') reward -= 8.0;
 
-  // Track awake span & perform biological wake-up recharge upon completing monolithic sleep!
+  // Track awake span, wake-relative slot count & perform biological wake-up recharge upon completing monolithic sleep!
   if (effectiveAction !== ActionId.SLEEP) {
     s.hoursAwake = clamp(s.hoursAwake + 0.25, 0, 30);
+    s.ticksSinceWake = (s.ticksSinceWake ?? 0) + 1;
+    s.awakeHoursToday = (s.awakeHoursToday ?? 0) + 0.25;
     if (s.sleepCurrentBlockHours > 0) {
       const finishedSleepHours = s.sleepCurrentBlockHours;
+      const targetSleep = clamp(dna.avgSleepHours, 7.5, 9.75);
       s.sleepCurrentBlockHours = 0;
+      s.ticksSinceWake = 1;
       if (finishedSleepHours >= 2.5) {
         s.sleepLastNightHours = finishedSleepHours;
+        s.rollingSleepHours = clamp(
+          (s.rollingSleepHours ?? targetSleep) * 0.78 + finishedSleepHours * 0.22,
+          4,
+          12
+        );
+        s.sleepDebtHours = clamp(
+          (s.sleepDebtHours ?? 0) * 0.72 + (targetSleep - finishedSleepHours),
+          0,
+          10
+        );
       }
-      // Morning Prefrontal & Hormonal Reset happens UPON WAKING from monolithic sleep (>=6.5h),
-      // NOT at 00:00 midnight (preventing backwards phase-drift exploits!)
+      // Morning Prefrontal, Hormonal & Macro-CNS Reset happens UPON WAKING from monolithic sleep (>=6.5h),
+      // completely independent of what wall-clock hour (07:00, 13:25, 19:30) the user woke up!
       if (finishedSleepHours >= 6.5) {
+        if (finishedSleepHours >= 7.0 && s.overdraftToday < 5.0) {
+          // Graded CNS recovery per restful wake-sleep cycle (full +6% at 0 overdraft, tapers smoothly to 0 at 5.0 overdraft)
+          const calmFactor = clamp(1 - s.overdraftToday / 5.0, 0.2, 1.0);
+          const prevMacro = s.macroWill;
+          const heal = (s.cnsComa ? 6.2 : 5.0) * calmFactor;
+          s.macroWill = clamp(s.macroWill + heal, 0, 100);
+          s.burnout = clamp(s.burnout - 5.5 * calmFactor, 0, 100);
+          if (s.cnsComa) {
+            reward += (s.macroWill - prevMacro) * 0.55;
+          }
+        } else if (s.overdraftToday > 5.0) {
+          reward -= s.overdraftToday * (s.cnsComa ? 0.45 : 0.25);
+        }
+
+        if (s.macroWill < config.comaEnterThreshold) {
+          s.cnsComa = true;
+        } else if (s.cnsComa && s.macroWill >= config.comaExitThreshold) {
+          s.cnsComa = false;
+          reward += 8.0;
+        }
+
+        // Reset wake-cycle overdraft counter at the start of the newly recharged wake episode
+        s.overdraftToday = 0;
+
         s.dailyWillCap = computeDailyWillCap(
           s.habit,
           s.cnsComa,
@@ -932,7 +999,7 @@ export function stepEnvironment(
           10,
           wakeMoodCap
         );
-        // Hepatic morning glycogen keeps waking satiety ~67-70% -> Meal #1 naturally unlocks ~1.5h after waking (CSV: 1.59h)
+        // Hepatic morning glycogen keeps waking satiety ~67-70% -> Meal #1 naturally unlocks ~1.5h after waking
         s.satiety = clamp(Math.max(s.satiety, 67), 65, 71);
       }
     }
@@ -947,40 +1014,47 @@ export function stepEnvironment(
     dayEnded = true;
     s.tickInDay = 0;
     const wasDayOne = s.day === 1;
+    const dayAwakeSpan = s.awakeHoursToday ?? 14;
     s.day++;
 
-    // Update sleepLastNightHours only if an all-nighter occurred (completed sleep blocks already updated it upon waking)
+    // Update sleepLastNightHours & sleepDebtHours if an all-nighter occurred
     const sleepTicksToday = s.todaySchedule.filter((a) => a === ActionId.SLEEP).length;
-    if (!wasDayOne && sleepTicksToday === 0 && effectiveAction !== ActionId.SLEEP) {
+    if (!wasDayOne && s.hoursAwake >= 22.0 && sleepTicksToday === 0 && effectiveAction !== ActionId.SLEEP) {
       s.sleepLastNightHours = 0;
+      s.sleepDebtHours = clamp((s.sleepDebtHours ?? 0) + 6.0, 0, 10);
+      s.rollingSleepHours = clamp((s.rollingSleepHours ?? 8.5) * 0.78, 3, 12);
     }
 
+    // Pro-rate Day-1 quotas if simulation started late in the calendar day (supports shifted 24h wake schedules!)
+    const dayOneScale = wasDayOne ? clamp(dayAwakeSpan / 11.0, 0, 1) : 1.0;
+
     // 1. Work obligation check (Anti-Cheat #3 — strict daily work target, e.g. 3.0h)
-    const workShortfall = Math.max(0, config.dailyWorkTargetHours - s.workTodayHours);
+    const effectiveWorkTarget = config.dailyWorkTargetHours * dayOneScale;
+    const workShortfall = Math.max(0, effectiveWorkTarget - s.workTodayHours);
     if (workShortfall > 0.15) {
       s.obligationDebt = clamp(s.obligationDebt + workShortfall * 18, 0, 100);
       reward -= workShortfall * 4.0;
-    } else {
+    } else if (!wasDayOne || dayOneScale >= 0.5) {
       s.obligationDebt = clamp(s.obligationDebt - 22, 0, 100);
-      reward += 3.5;
+      reward += 3.5 * dayOneScale;
     }
 
-    // 2. Chores / Food / Groceries check (pro-rated on Day 1 when simulation starts at ~13:00 wake-up)
+    // 2. Chores / Food / Groceries check (pro-rated on Day 1 for arbitrary wake hours)
     const effectiveChoresTarget = wasDayOne
-      ? Math.min(config.dailyChoresTargetHours, 1.0)
+      ? Math.min(config.dailyChoresTargetHours * dayOneScale, 1.0)
       : config.dailyChoresTargetHours;
     const choresShortfall = Math.max(0, effectiveChoresTarget - s.choresTodayHours);
     if (choresShortfall > 0.35) {
       s.choresDebt = clamp(s.choresDebt + choresShortfall * 15, 0, 100);
       reward -= choresShortfall * 1.6;
-    } else {
+    } else if (!wasDayOne || dayOneScale >= 0.5) {
       s.choresDebt = clamp(s.choresDebt - 18, 0, 100);
-      reward += 1.0;
+      reward += 1.0 * dayOneScale;
     }
 
-    // 3. Sleep hygiene aligned to user's calibrated baseline (~8.5–9.75h for 9.1h CSV norm)
+    // 3. Sleep hygiene aligned to user's calibrated baseline (~8.5–10.0h for 9.1h CSV norm + debt recovery)
     const minHealthySleep = clamp(dna.avgSleepHours - 0.85, 7.25, 8.5);
-    const maxHealthySleep = clamp(dna.avgSleepHours + 0.65, 9.0, 10.0);
+    const maxHealthySleep = clamp(dna.avgSleepHours + 0.85, 9.0, 10.5);
     if (s.sleepLastNightHours < minHealthySleep) {
       s.burnout = clamp(s.burnout + (minHealthySleep - s.sleepLastNightHours) * 4.5, 0, 100);
       reward -= (minHealthySleep - s.sleepLastNightHours) * 2.3;
@@ -1028,20 +1102,7 @@ export function stepEnvironment(
       reward -= (s.dopamineTodayHours - 0.75) * 0.8;
     }
 
-    // 5. Overnight Dual-Tank Regeneration & Coma Hysteresis
-    if (s.overdraftToday < 2.0 && s.sleepLastNightHours >= 7.0) {
-      // Calm zero-overdraft day heals Macro Willpower tank (~5.5-6% per restful day -> ~6-8 days out of Coma)
-      const prevMacro = s.macroWill;
-      const heal = s.cnsComa ? 6.0 : 5.0;
-      s.macroWill = clamp(s.macroWill + heal, 0, 100);
-      s.burnout = clamp(s.burnout - 5.5, 0, 100);
-      if (s.cnsComa) {
-        reward += (s.macroWill - prevMacro) * 0.55; // reward steady CNS recovery out of coma
-      }
-    } else if (s.overdraftToday > 4.0) {
-      reward -= s.overdraftToday * (s.cnsComa ? 0.55 : 0.3);
-    }
-
+    // 5. Coma threshold check at calendar rollover (actual Macro_Will sleep healing & overdraft reset happen upon waking from monolithic sleep!)
     if (s.macroWill < config.comaEnterThreshold) {
       s.cnsComa = true;
       reward -= 5.0;
@@ -1066,15 +1127,20 @@ export function stepEnvironment(
       s.mood = clamp(s.mood - (7.0 - s.sleepLastNightHours) * 4.0, 8, nextMoodCap);
     }
 
-    // Reset daily accumulators (satiety, digestionEnergyBuffer & hoursAwake carry over continuously!)
+    // Update rolling multi-day history (7-day EMA of practice & clean zero-binge/low-overdraft days)
+    const wasCleanDay = s.breaksToday === 0 && s.dopamineTodayHours <= 0.25 && s.overdraftToday <= 2.5 ? 1 : 0;
+    s.rollingPracticeHours = clamp((s.rollingPracticeHours ?? 0.4) * 0.78 + s.practiceTodayHours * 0.22, 0, 8);
+    s.rollingCleanDayRatio = clamp((s.rollingCleanDayRatio ?? 0.5) * 0.78 + wasCleanDay * 0.22, 0, 1);
+
+    // Reset daily calendar accumulators (satiety, digestionEnergyBuffer, hoursAwake, overdraftToday & rolling history carry over across midnight until sleep!)
     s.workTodayHours = 0;
     s.practiceTodayHours = 0;
     s.choresTodayHours = 0;
     s.dopamineTodayHours = 0;
     s.sleepTodayHours = 0;
+    s.awakeHoursToday = 0;
     s.mealsToday = 0;
     s.breaksToday = 0;
-    s.overdraftToday = 0;
     if (mutateInPlace) {
       s.todaySchedule.fill(null);
       s.todayBreakFlags.fill(false);

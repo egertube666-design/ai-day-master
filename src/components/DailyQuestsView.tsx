@@ -49,7 +49,18 @@ import {
   createRng,
   stepEnvironment,
 } from '../sim/lifeEnv';
+import {
+  BorgPointInput,
+  computeRollingHistoryFromRealDays,
+  createEmptyRealDay,
+  RealDayIndexRow,
+  RealDayRecord,
+  RealDaysSummaryResponse,
+  RollingRealHistorySummary,
+} from '../sim/realDays';
+import { getTodayDateKey } from '../sim/experiments';
 import { MaskablePPOAgent } from '../rl/ppo';
+import { RealDayTimelineCard } from './RealDayTimelineCard';
 
 interface DailyQuestsViewProps {
   activeModel: SerializedModel;
@@ -57,6 +68,12 @@ interface DailyQuestsViewProps {
   dna: CalibratedDNA;
   isTraining?: boolean;
   trainProgress?: { completed: number; total: number };
+  initialExperiments?: ExperimentsSummaryResponse | null;
+  initialRealDays?: RealDaysSummaryResponse | null;
+  onSyncBootstrap?: (
+    exp: ExperimentsSummaryResponse | null,
+    rd: RealDaysSummaryResponse | null
+  ) => void;
   onApplyCalibratedPhysics: (patch: Partial<PhysicsConfig>) => void;
   onRetrainWithCalibratedPhysics: (patch: Partial<PhysicsConfig>) => void;
 }
@@ -117,11 +134,18 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   dna,
   isTraining = false,
   trainProgress,
+  initialExperiments = null,
+  initialRealDays = null,
+  onSyncBootstrap,
   onApplyCalibratedPhysics,
   onRetrainWithCalibratedPhysics,
 }) => {
-  const [summary, setSummary] = useState<ExperimentsSummaryResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [summary, setSummary] = useState<ExperimentsSummaryResponse | null>(() => initialExperiments);
+  const [realDaysSummary, setRealDaysSummary] = useState<RealDaysSummaryResponse | null>(() => initialRealDays);
+  const [selectedRealDay, setSelectedRealDay] = useState<RealDayRecord>(() =>
+    initialRealDays?.todayRecord ?? createEmptyRealDay(getTodayDateKey())
+  );
+  const [loading, setLoading] = useState<boolean>(() => !initialExperiments);
   const [apiError, setApiError] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
@@ -243,20 +267,187 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     setLoading(true);
     setApiError(null);
     try {
-      const res = await fetch('/api/experiments/summary');
+      const res = await fetch('/api/bootstrap');
       if (!res.ok) throw new Error('HTTP ' + res.status);
-      const data = (await res.json()) as ExperimentsSummaryResponse;
-      setSummary(data);
+      const data = (await res.json()) as {
+        experiments: ExperimentsSummaryResponse;
+        realDays: RealDaysSummaryResponse;
+      };
+      setSummary(data.experiments);
+      setRealDaysSummary(data.realDays);
+      setSelectedRealDay((prev) =>
+        prev.dateKey === data.realDays.todayDateKey ? data.realDays.todayRecord : prev
+      );
+      onSyncBootstrap?.(data.experiments, data.realDays);
     } catch {
-      setApiError('Не удалось подключиться к локальному серверу сохранения (/api/experiments/summary).');
+      setApiError('Не удалось подключиться к локальному серверу сохранения (/api/bootstrap).');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onSyncBootstrap]);
+
+  // Sync incoming bootstrap props without firing redundant HTTP requests
+  useEffect(() => {
+    if (initialExperiments) {
+      setSummary(initialExperiments);
+      setLoading(false);
+    }
+  }, [initialExperiments]);
 
   useEffect(() => {
-    loadSummary();
-  }, [loadSummary]);
+    if (initialRealDays) {
+      setRealDaysSummary(initialRealDays);
+      setSelectedRealDay((prev) =>
+        prev.dateKey === initialRealDays.todayDateKey && prev.stats.loggedSlots === 0
+          ? initialRealDays.todayRecord
+          : prev
+      );
+      if (initialRealDays.todayRecord.wakeTimeHm) {
+        setWakeTimeHm(initialRealDays.todayRecord.wakeTimeHm);
+      }
+    }
+  }, [initialRealDays]);
+
+  useEffect(() => {
+    if (!initialExperiments || !initialRealDays) {
+      loadSummary();
+    }
+  }, [initialExperiments, initialRealDays, loadSummary]);
+
+  const handleSelectRealDate = useCallback(async (dateKey: string) => {
+    setApiError(null);
+    try {
+      const res = await fetch(`/api/real-days/day/${encodeURIComponent(dateKey)}`);
+      if (!res.ok) throw new Error('Не удалось загрузить день');
+      const data = (await res.json()) as { day: RealDayRecord };
+      setSelectedRealDay(data.day);
+      if (data.day.wakeTimeHm) {
+        setWakeTimeHm(data.day.wakeTimeHm);
+      }
+    } catch (e) {
+      setApiError(e instanceof Error ? e.message : 'Ошибка чтения дня.');
+    }
+  }, []);
+
+  const handleSaveBatchSlots = useCallback(
+    async (params: {
+      dateKey: string;
+      slotIndices: number[];
+      actionId: ActionId;
+      wakeTimeHm?: string;
+      dayNote?: string;
+      startBorg?: BorgPointInput | null;
+      endBorg?: BorgPointInput | null;
+    }) => {
+      setApiError(null);
+      const res = await fetch('/api/real-days/batch-slots', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...params,
+          source: 'retroactive',
+        }),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        const msg = errBody.error || 'Не удалось сохранить слоты реального дня.';
+        setApiError(msg);
+        throw new Error(msg);
+      }
+      const saved = (await res.json()) as {
+        day: RealDayRecord;
+        days: RealDayIndexRow[];
+        rollingHistory: RollingRealHistorySummary;
+      };
+      if (saved.day.dateKey === selectedRealDay.dateKey) {
+        setSelectedRealDay(saved.day);
+      }
+      setRealDaysSummary((prev) => {
+        const next: RealDaysSummaryResponse = {
+          storageDir: 'data/real_days/',
+          indexFile: 'data/real_days/daily_stats_index.json',
+          gitTracked: true,
+          todayDateKey: prev?.todayDateKey ?? getTodayDateKey(),
+          todayRecord:
+            saved.day.dateKey === (prev?.todayDateKey ?? getTodayDateKey())
+              ? saved.day
+              : prev?.todayRecord ?? saved.day,
+          days: saved.days,
+          rollingHistory: saved.rollingHistory,
+        };
+        onSyncBootstrap?.(null, next);
+        return next;
+      });
+      if (params.startBorg) {
+        await loadSummary();
+      }
+    },
+    [selectedRealDay.dateKey, onSyncBootstrap, loadSummary]
+  );
+
+  const handleClearRealSlots = useCallback(
+    async (dateKey: string, slotIndices: number[]) => {
+      setApiError(null);
+      const res = await fetch(`/api/real-days/day/${encodeURIComponent(dateKey)}/slots`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slotIndices }),
+      });
+      if (!res.ok) {
+        setApiError('Не удалось очистить выбранные слоты.');
+        return;
+      }
+      const saved = (await res.json()) as {
+        day: RealDayRecord;
+        days: RealDayIndexRow[];
+        rollingHistory: RollingRealHistorySummary;
+      };
+      setSelectedRealDay(saved.day);
+      setRealDaysSummary((prev) =>
+        prev
+          ? {
+              ...prev,
+              todayRecord: saved.day.dateKey === prev.todayDateKey ? saved.day : prev.todayRecord,
+              days: saved.days,
+              rollingHistory: saved.rollingHistory,
+            }
+          : prev
+      );
+    },
+    []
+  );
+
+  const handleSaveDayMeta = useCallback(
+    async (dateKey: string, patch: { wakeTimeHm?: string; dayNote?: string }) => {
+      setApiError(null);
+      const res = await fetch(`/api/real-days/day/${encodeURIComponent(dateKey)}/meta`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) {
+        setApiError('Не удалось сохранить заметку дня.');
+        return;
+      }
+      const saved = (await res.json()) as {
+        day: RealDayRecord;
+        days: RealDayIndexRow[];
+        rollingHistory: RollingRealHistorySummary;
+      };
+      setSelectedRealDay(saved.day);
+      setRealDaysSummary((prev) =>
+        prev
+          ? {
+              ...prev,
+              todayRecord: saved.day.dateKey === prev.todayDateKey ? saved.day : prev.todayRecord,
+              days: saved.days,
+              rollingHistory: saved.rollingHistory,
+            }
+          : prev
+      );
+    },
+    []
+  );
 
   // 15-min countdown tick
   useEffect(() => {
@@ -291,13 +482,24 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     };
   }, [summary?.recentCheckins]);
 
-  // Live 206-Year Grandmaster PPO Advisor + 2-hour lookahead
+  const rollingHistory: RollingRealHistorySummary = useMemo(
+    () =>
+      realDaysSummary?.rollingHistory ??
+      computeRollingHistoryFromRealDays([], dna.avgSleepHours),
+    [realDaysSummary?.rollingHistory, dna.avgSleepHours]
+  );
+
+  // Live 206-Year Grandmaster PPO Advisor + 2-hour lookahead (schedule-invariant + rolling 7d history!)
   const agent = useMemo(() => MaskablePPOAgent.fromSerializedModel(activeModel), [activeModel]);
   const liveAdvisor = useMemo(() => {
     const parsedWake = parseWakeTimeHm(wakeTimeHm);
     const baseWakeHours = parsedWake !== null ? parsedWake : (dna.preferredSleepStartHour + dna.avgSleepHours) % 24;
     const virtualHour = ((baseWakeHours + hoursAwake) % 24 + 24) % 24;
     const satietyPct = hungerLevel === 'fed' ? 76 : hungerLevel === 'hungry' ? 42 : 20;
+
+    const todayRealStats = realDaysSummary?.todayRecord.stats;
+    const effectiveWorkToday = Math.max(workDoneTodayHours, todayRealStats?.workHours ?? 0);
+    const effectivePracticeToday = Math.max(practiceDoneTodayHours, todayRealStats?.practiceHours ?? 0);
 
     const estMacro = macroWillKnown ? borgToPct(macroWillBorg) : 12;
     const st = createInitialState(config, {
@@ -307,6 +509,9 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       initialMood: borgToPct(moodBorg),
       initialSatiety: satietyPct,
       initialHoursAwake: hoursAwake,
+      initialSleepDebtHours: rollingHistory.rollingSleepDebtHours,
+      initialRollingSleepHours: rollingHistory.rollingSleepHours7d,
+      initialRollingCleanDayRatio: rollingHistory.rollingCleanDayRatio7d,
       startHour: virtualHour,
     });
 
@@ -314,7 +519,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     st.dailyWillCap = computeDailyWillCap(
       st.habit,
       st.cnsComa,
-      dna.avgSleepHours,
+      rollingHistory.rollingSleepHours7d || dna.avgSleepHours,
       st.burnout,
       config,
       st.dopamineHabit,
@@ -326,8 +531,8 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     st.craving = borgToPct(cravingBorg);
     st.mood = borgToPct(moodBorg);
     st.satiety = satietyPct;
-    st.workTodayHours = workDoneTodayHours;
-    st.practiceTodayHours = practiceDoneTodayHours;
+    st.workTodayHours = effectiveWorkToday;
+    st.practiceTodayHours = effectivePracticeToday;
     st.lastAction = actualActionId;
 
     const ev = agent.evaluate(st, config, dna, createRng(77), true);
@@ -408,6 +613,8 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     workDoneTodayHours,
     practiceDoneTodayHours,
     actualActionId,
+    realDaysSummary?.todayRecord.stats,
+    rollingHistory,
   ]);
 
   const handleAcceptAdvisorMove = () => {
@@ -955,6 +1162,26 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
               </div>
             </div>
           </section>
+
+          {/* 96-Slot Real-Day Retroactive Multi-Block Timeline & Multi-Day Git-Tracked Statistics */}
+          <RealDayTimelineCard
+            todayDateKey={realDaysSummary?.todayDateKey ?? getTodayDateKey()}
+            selectedDay={selectedRealDay}
+            days={realDaysSummary?.days ?? []}
+            rollingHistory={rollingHistory}
+            wakeTimeHm={wakeTimeHm}
+            avgSleepHours={dna.avgSleepHours}
+            defaultBorg={{
+              energyBorg,
+              dailyWillBorg,
+              burnBorg: burnIntensityBorg,
+              moodBorg,
+            }}
+            onSelectDate={handleSelectRealDate}
+            onSaveBatchSlots={handleSaveBatchSlots}
+            onClearSlots={handleClearRealSlots}
+            onSaveDayMeta={handleSaveDayMeta}
+          />
 
           {/* Fast 4-Slider Onion-Skin Check-In Form */}
           <form

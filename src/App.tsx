@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Square } from 'lucide-react';
 import {
   CalibratedDNA,
@@ -8,15 +8,14 @@ import {
   SimState,
 } from './sim/types';
 import { buildFallbackDNA, calibrateFromSttCsv } from './sim/csvParser';
+import { ExperimentsSummaryResponse } from './sim/experiments';
+import { RealDaysSummaryResponse } from './sim/realDays';
 import { createInitialState, createRng, RngFn, stepEnvironment } from './sim/lifeEnv';
 import { MaskablePPOAgent, selectHeroicBlitzAction, validateSerializedModel } from './rl/ppo';
 import { PRETRAINED_CHECKPOINTS } from './rl/pretrainedModels';
 import type { WorkerInboundMessage, WorkerOutboundMessage } from './rl/trainer.worker';
 import { BrainPresetId, ColonyView } from './components/ColonyView';
-
-const DailyQuestsView = lazy(() =>
-  import('./components/DailyQuestsView').then((m) => ({ default: m.DailyQuestsView }))
-);
+import { DailyQuestsView } from './components/DailyQuestsView';
 
 type TabId = 'colony' | 'quests';
 
@@ -25,8 +24,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: 'quests', label: 'Дейлики и Тесты' },
 ];
 
-const ATTACHED_CSV_URL = '/assets/aistudio/stt_records_20261129_220715_7e48f6c4.csv';
-const CUSTOM_MODEL_STORAGE_KEY = 'chronos-twin-custom-ppo-v6';
+const CUSTOM_MODEL_STORAGE_KEY = 'chronos-twin-custom-ppo-v8';
 
 function buildInitialTwinState(cfg: PhysicsConfig, dnaData: CalibratedDNA): SimState {
   const wakeHour = (dnaData.preferredSleepStartHour + dnaData.avgSleepHours) % 24;
@@ -78,23 +76,39 @@ export default function App() {
     total: 0,
   });
   const [workerError, setWorkerError] = useState<string | null>(null);
+  const [bootstrapExperiments, setBootstrapExperiments] = useState<ExperimentsSummaryResponse | null>(null);
+  const [bootstrapRealDays, setBootstrapRealDays] = useState<RealDaysSummaryResponse | null>(null);
 
-  // Auto-load user's real attached Simple Time Tracker CSV on mount
+  // Single unified HTTP request on mount (/api/bootstrap): loads CSV DNA + experiments + 96-slot real days at once
   useEffect(() => {
     let cancelled = false;
-    fetch(ATTACHED_CSV_URL)
-      .then((res) => (res.ok ? res.text() : Promise.reject(new Error('CSV not found'))))
-      .then((csvText) => {
-        if (cancelled || !csvText.trim()) return;
-        const calibrated = calibrateFromSttCsv(csvText, 'stt_records_20261129_220715.csv');
-        setDna(calibrated);
-        setConfig((prev) => ({
-          ...prev,
-          dailyChoresTargetHours: calibrated.dailyChoresHours,
-        }));
-      })
+    fetch('/api/bootstrap')
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Bootstrap HTTP ' + res.status))))
+      .then(
+        (payload: {
+          csvText?: string;
+          experiments?: ExperimentsSummaryResponse;
+          realDays?: RealDaysSummaryResponse;
+        }) => {
+          if (cancelled) return;
+          if (payload.csvText && payload.csvText.trim().length > 0) {
+            const calibrated = calibrateFromSttCsv(payload.csvText, 'stt_records_20261129_220715.csv');
+            setDna(calibrated);
+            setConfig((prev) => ({
+              ...prev,
+              dailyChoresTargetHours: calibrated.dailyChoresHours,
+            }));
+          }
+          if (payload.experiments) {
+            setBootstrapExperiments(payload.experiments);
+          }
+          if (payload.realDays) {
+            setBootstrapRealDays(payload.realDays);
+          }
+        }
+      )
       .catch(() => {
-        // Fallback DNA already initialized cleanly
+        // Fallback DNA already initialized cleanly in memory
       });
     return () => {
       cancelled = true;
@@ -367,29 +381,27 @@ export default function App() {
           />
         )}
 
-        <Suspense
-          fallback={
-            <div className="bg-[#131A26] border border-[#232E42] rounded-lg p-6 text-xs text-[#94A3B8]">
-              Загрузка раздела...
-            </div>
-          }
-        >
-          {activeTab === 'quests' && (
-            <DailyQuestsView
-              activeModel={activeNeuralModel}
-              config={config}
-              dna={dna}
-              isTraining={isTraining}
-              trainProgress={trainProgress}
-              onApplyCalibratedPhysics={handleUpdateConfig}
-              onRetrainWithCalibratedPhysics={(patch) => {
-                const nextConfig = { ...config, ...patch };
-                setConfig(nextConfig);
-                handleStartTraining('warm_start', 60, nextConfig);
-              }}
-            />
-          )}
-        </Suspense>
+        {activeTab === 'quests' && (
+          <DailyQuestsView
+            activeModel={activeNeuralModel}
+            config={config}
+            dna={dna}
+            isTraining={isTraining}
+            trainProgress={trainProgress}
+            initialExperiments={bootstrapExperiments}
+            initialRealDays={bootstrapRealDays}
+            onSyncBootstrap={(exp, rd) => {
+              if (exp) setBootstrapExperiments(exp);
+              if (rd) setBootstrapRealDays(rd);
+            }}
+            onApplyCalibratedPhysics={handleUpdateConfig}
+            onRetrainWithCalibratedPhysics={(patch) => {
+              const nextConfig = { ...config, ...patch };
+              setConfig(nextConfig);
+              handleStartTraining('warm_start', 60, nextConfig);
+            }}
+          />
+        )}
       </main>
     </div>
   );

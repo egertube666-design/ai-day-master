@@ -11,7 +11,7 @@ export enum ActionId {
 }
 
 export const NUM_ACTIONS = 9;
-export const OBS_DIM = 26;
+export const OBS_DIM = 30;
 export const TICKS_PER_DAY = 96; // 15-minute intervals
 
 export interface ActionMeta {
@@ -222,6 +222,12 @@ export interface SimState {
   digestionEnergyBuffer: number; // 0..30 delayed post-meal energy released 15–60 min after eating
   digestionDelayTicks: number; // 15-min digestion onset delay before energy rises
   hoursAwake: number; // continuous hours since last sleep block (drives biological sleep pressure)
+  ticksSinceWake: number; // 15-min cells elapsed since waking from last sleep block
+  sleepDebtHours: number; // rolling multi-day sleep debt (0..10h, dynamically shifts sleep pressure & recovery length)
+  rollingSleepHours: number; // 7-day EMA of daily sleep duration
+  rollingPracticeHours: number; // 7-day EMA of daily practice hours
+  rollingCleanDayRatio: number; // 0..1 7-day EMA of clean days without relapse/overdraft
+  awakeHoursToday: number; // awake hours elapsed in current calendar day (for Day-1 pro-rating under shifted schedules)
   dailyWill: number;
   dailyWillCap: number;
   macroWill: number;

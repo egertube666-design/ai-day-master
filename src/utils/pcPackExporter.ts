@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 import numpy as np
 
-OBS_DIM = 26
+OBS_DIM = 30
 NUM_ACTIONS = 9
 TICKS_PER_DAY = 96
 
@@ -69,9 +69,9 @@ class LifeTwinEnv:
 
     def reset(self, randomize_regime: bool = True) -> np.ndarray:
         self.day = 1
-        wake_base = (float(self.dna.get("preferredSleepStartHour", 4)) + float(self.dna.get("avgSleepHours", 9.1))) % 24.0
-        init_awake = (self.rng.random() * 10.5) if randomize_regime else 0.0
-        start_h = (wake_base + init_awake + ((self.rng.random() - 0.5) * 1.2 if randomize_regime else 0.0) + 24.0) % 24.0
+        wake_base = (self.rng.random() * 24.0) if randomize_regime else ((float(self.dna.get("preferredSleepStartHour", 4)) + float(self.dna.get("avgSleepHours", 9.1))) % 24.0)
+        init_awake = (self.rng.random() * 14.0) if randomize_regime else 0.0
+        start_h = (wake_base + init_awake + 24.0) % 24.0
         self.tick = int(round(start_h * 4.0)) % TICKS_PER_DAY
         roll = self.rng.random() if randomize_regime else 0.0
         base_dopa = float(self.dna.get("initialDopamineHabit", 0.88))
@@ -97,6 +97,11 @@ class LifeTwinEnv:
         self.digestion_buf = 0.0
         self.digestion_delay = 0
         self.hours_awake = init_awake
+        self.ticks_since_wake = int(round(init_awake * 4.0))
+        self.sleep_debt = (self.rng.random() * 4.5) if (randomize_regime and self.rng.random() < 0.35) else 0.0
+        self.rolling_sleep = clamp(float(self.dna.get("avgSleepHours", 9.1)) - self.sleep_debt * 0.4 + ((self.rng.random() - 0.5) * 1.2 if randomize_regime else 0.0), 6.0, 10.2)
+        self.rolling_clean_ratio = clamp(self.habit * 0.6 + (1.0 - self.dopamine_habit) * 0.35 + ((self.rng.random() - 0.5) * 0.3 if randomize_regime else 0.0), 0.05, 1.0)
+        self.awake_hours_today = 0.0
         self.meals_today = 0
         self.cns_coma = self.macro_will < self.cfg["comaEnterThreshold"]
         self.burnout = 42.0 if self.cns_coma else 8.0
@@ -143,16 +148,13 @@ class LifeTwinEnv:
             return mask
 
         target_sleep = clamp(float(self.dna.get("avgSleepHours", 9.1)), 7.5, 9.75)
-        min_sleep_core = clamp(target_sleep - 0.1, 7.5, 9.25)
-        max_sleep_block = clamp(target_sleep + 0.65, 8.75, 10.0)
-        pref_bed = float(self.dna.get("preferredSleepStartHour", 4))
-        hour_f = (self.tick / TICKS_PER_DAY) * 24.0
-        rel_bed = ((hour_f - pref_bed + 36.0) % 24.0) - 12.0
-        in_bed_win = -1.0 <= rel_bed <= 3.5
-        ideal_awake = clamp(24.0 - target_sleep, 13.5, 16.5)
-        min_awake_win = clamp(ideal_awake - 1.65, 12.0, 14.0)
-        max_awake_win = clamp(ideal_awake + 0.85, 15.0, 16.5)
-        max_awake_hard = 17.5
+        debt_adj = clamp(self.sleep_debt * 0.35, 0.0, 1.0)
+        min_sleep_core = clamp(target_sleep - 0.1 + debt_adj * 0.3, 7.5, 9.75)
+        max_sleep_block = clamp(target_sleep + 0.65 + debt_adj * 0.6, 8.75, 10.5)
+        ideal_awake = clamp(24.0 - target_sleep - debt_adj * 0.5, 12.5, 16.5)
+        min_awake_for_sleep = clamp(ideal_awake - 1.15, 11.5, 14.25)
+        max_awake_soft = clamp(ideal_awake + 0.65, 14.5, 16.25)
+        max_awake_hard = 17.0
         in_sleep_block = self.last_action == SLEEP and self.sleep_block > 0.0
         in_meal_block = self.last_action in (CHORES, PULSE_CHORES)
 
@@ -173,7 +175,7 @@ class LifeTwinEnv:
                 mask[PULSE_CHORES] = True
             return mask
         if (not in_sleep_block) and (
-            self.energy <= 6.0 or self.hours_awake >= max_awake_hard or (in_bed_win and self.hours_awake >= max_awake_win)
+            self.energy <= 6.0 or self.hours_awake >= max_awake_hard or (self.hours_awake >= max_awake_soft and self.energy <= 52.0)
         ):
             mask[:] = False
             mask[SLEEP] = True
@@ -182,9 +184,9 @@ class LifeTwinEnv:
             if self.sleep_block >= max_sleep_block:
                 mask[SLEEP] = False
         else:
-            can_sleep = (self.sleep_ticks_today * 0.25) < 10.0 and (
-                (in_bed_win and (self.hours_awake >= min_awake_win or self.energy <= 28.0 or self.mood < 22.0))
-                or self.hours_awake >= max_awake_hard - 0.5
+            can_sleep = (
+                self.hours_awake >= min_awake_for_sleep
+                or (self.hours_awake >= 9.5 and (self.energy <= 22.0 or self.mood < 18.0) and (self.sleep_ticks_today * 0.25) < 10.0)
                 or self.energy <= 10.0
             )
             if not can_sleep:
@@ -200,15 +202,24 @@ class LifeTwinEnv:
             mask[WORK_DEEP] = False
             mask[WORK_SHALLOW] = False
             mask[PULSE_WORK] = False
+        if self.cns_coma and self.overdraft_today >= 3.5 and self.daily_will <= self.daily_cap * 0.32:
+            mask[PRACTICE_DEEP] = False
         if not mask.any():
             mask[CLEAN_REST] = True
         return mask
 
+    def _wake_rel_vuln(self) -> float:
+        csv_wake = (float(self.dna.get("preferredSleepStartHour", 4)) + float(self.dna.get("avgSleepHours", 9.1))) % 24.0
+        mapped_h = int((csv_wake + max(0.0, self.hours_awake)) % 24.0) % 24
+        return float(self.dna["vulnerabilityByHour"][mapped_h])
+
     def observe(self) -> np.ndarray:
-        hour_f = (self.tick / TICKS_PER_DAY) * 24.0
-        hour_i = int(hour_f) % 24
-        ang = (hour_f / 24.0) * math.tau
-        vuln = self.dna["vulnerabilityByHour"][hour_i]
+        target_sleep = clamp(float(self.dna.get("avgSleepHours", 9.1)), 7.5, 9.75)
+        ideal_awake = clamp(24.0 - target_sleep, 13.0, 16.5)
+        in_sleep = self.last_action == SLEEP and self.sleep_block > 0.0
+        bio_frac = (0.62 + 0.38 * clamp(self.sleep_block / target_sleep, 0.0, 1.0)) if in_sleep else (0.62 * clamp(self.hours_awake / ideal_awake, 0.0, 1.25))
+        ang = bio_frac * math.tau
+        vuln = self._wake_rel_vuln()
         return np.array([
             math.sin(ang),
             math.cos(ang),
@@ -236,6 +247,10 @@ class LifeTwinEnv:
             self.mood / 100.0,
             self.satiety / 100.0,
             clamp(self.hours_awake / 18.0, 0.0, 1.0),
+            clamp(self.ticks_since_wake / 64.0, 0.0, 1.0),
+            clamp(self.sleep_debt / 8.0, 0.0, 1.0),
+            clamp(self.rolling_sleep / 10.0, 0.0, 1.2) / 1.2,
+            clamp(self.rolling_clean_ratio, 0.0, 1.0),
         ], dtype=np.float32)
 
     def _drain_will(self, cost: float) -> float:
@@ -289,8 +304,7 @@ class LifeTwinEnv:
         return clamp(sleep_m * energy_m * block_m * sat_m * debt_m * mood_m * hunger_m, 0.15, 1.25)
 
     def step(self, action: int) -> Tuple[np.ndarray, float, bool, Dict]:
-        hour = int((self.tick / TICKS_PER_DAY) * 24) % 24
-        vuln = self.dna["vulnerabilityByHour"][hour]
+        vuln = self._wake_rel_vuln()
         eff_action = int(action)
         break_trig = "NONE"
         in_break = self.break_ticks > 0
@@ -323,7 +337,7 @@ class LifeTwinEnv:
                     break_trig = "MAJOR"
                     self.break_type = "MAJOR"
                     bp = self.dna["bingeProfileTicks"]
-                    base = bp["morning"] if 6 <= hour < 13 else (bp["day"] if 13 <= hour < 21 else bp["night"])
+                    base = bp["morning"] if self.hours_awake < 4.0 else (bp["day"] if self.hours_awake < 11.0 else bp["night"])
                     self.break_ticks = int(clamp(base + round((self.rng.random() - 0.5) * 4), 5, 16))
                     eff_action = CHEAP_DOPAMINE
                     self.breaks_today += 1
@@ -390,12 +404,10 @@ class LifeTwinEnv:
             reward -= 0.45
 
         if eff_action == SLEEP:
-            pref = self.dna["preferredSleepStartHour"]
-            rel_b = ((hour - pref + 36) % 24) - 12
-            circ = 1.15 if -3 <= rel_b <= 10 else 0.78
-            target_sleep = clamp(float(self.dna.get("avgSleepHours", 9.1)), 7.5, 9.75)
+            homeo = 1.15 if (self.hours_awake >= 11.5 or self.sleep_block > 0.0) else 0.85
+            target_sleep = clamp(float(self.dna.get("avgSleepHours", 9.1)), 7.5, 9.75) + clamp(self.sleep_debt * 0.2, 0.0, 0.6)
             over = 0.30 if self.sleep_block > target_sleep + 0.5 else 1.0
-            self.energy = clamp(self.energy + 2.35 * circ * over, 0.0, 100.0)
+            self.energy = clamp(self.energy + 2.35 * homeo * over, 0.0, 100.0)
             self.resistance = clamp(self.resistance - 2.6, 0.0, 100.0)
             self.craving = clamp(self.craving - 1.4, 0.0, 100.0)
             if self.mood < base_mood:
@@ -403,6 +415,7 @@ class LifeTwinEnv:
             self.sleep_block += 0.25
             self.sleep_ticks_today += 1
             self.hours_awake = 0.0
+            self.ticks_since_wake = 0
             if self.sleep_block <= target_sleep + 0.15:
                 reward += 0.16
             else:
@@ -445,11 +458,11 @@ class LifeTwinEnv:
             practice_g = 0.25 * focus_eff
             self.practice_today += practice_g
             self.total_practice += practice_g
-            reward += practice_g * 6.5 - od * 0.28
+            reward += practice_g * 6.5 - od * (0.65 if self.cns_coma else 0.28)
         elif eff_action == PULSE_WORK:
-            self.energy = clamp(self.energy - 1.25, 0.0, 100.0)
-            p_drag = 1.0 + self.dopamine_habit * 0.35
-            cost = ((1.8 * trans_m if is_switch else 1.05) * self.cfg["pulseWillCostFactor"] + 0.65) * p_drag
+            self.energy = clamp(self.energy - 1.65, 0.0, 100.0)
+            p_drag = 1.0 + self.dopamine_habit * 0.22
+            cost = ((1.45 * trans_m if is_switch else 0.72) * self.cfg["pulseWillCostFactor"] + 0.20) * p_drag
             od = self._drain_will(cost)
             hab_s = 2.1 if self.pulse_freshness < 0.35 else 1.0
             self.resistance = clamp(self.resistance + 1.55 * hab_s * p_drag * sleep_stress * vuln, 0.0, 100.0)
@@ -537,12 +550,34 @@ class LifeTwinEnv:
 
         if eff_action != SLEEP:
             self.hours_awake = clamp(self.hours_awake + 0.25, 0.0, 30.0)
+            self.ticks_since_wake += 1
+            self.awake_hours_today += 0.25
             if self.sleep_block > 0.0:
                 finished = self.sleep_block
+                target_sl = clamp(float(self.dna.get("avgSleepHours", 9.1)), 7.5, 9.75)
                 self.sleep_block = 0.0
+                self.ticks_since_wake = 1
                 if finished >= 2.5:
                     self.sleep_last_night = finished
+                    self.rolling_sleep = clamp(self.rolling_sleep * 0.78 + finished * 0.22, 4.0, 12.0)
+                    self.sleep_debt = clamp(self.sleep_debt * 0.72 + (target_sl - finished), 0.0, 10.0)
                 if finished >= 6.5:
+                    if finished >= 7.0 and self.overdraft_today < 5.0:
+                        calm_f = clamp(1.0 - self.overdraft_today / 5.0, 0.2, 1.0)
+                        prev_mw = self.macro_will
+                        heal = (6.2 if self.cns_coma else 5.0) * calm_f
+                        self.macro_will = clamp(self.macro_will + heal, 0.0, 100.0)
+                        self.burnout = clamp(self.burnout - 5.5 * calm_f, 0.0, 100.0)
+                        if self.cns_coma:
+                            reward += (self.macro_will - prev_mw) * 0.55
+                    elif self.overdraft_today > 5.0:
+                        reward -= self.overdraft_today * (0.45 if self.cns_coma else 0.25)
+                    if self.macro_will < self.cfg["comaEnterThreshold"]:
+                        self.cns_coma = True
+                    elif self.cns_coma and self.macro_will >= self.cfg["comaExitThreshold"]:
+                        self.cns_coma = False
+                        reward += 8.0
+                    self.overdraft_today = 0.0
                     self.daily_cap = self._compute_daily_cap()
                     self.daily_will = self.daily_cap
                     self.resistance = clamp(self.resistance * 0.25, 0.0, 100.0)
@@ -560,32 +595,37 @@ class LifeTwinEnv:
         if self.tick >= TICKS_PER_DAY:
             day_ended = True
             was_day_one = self.day == 1
+            day_awake_span = self.awake_hours_today
             self.tick = 0
             self.day += 1
-            if (not was_day_one) and self.sleep_ticks_today == 0 and eff_action != SLEEP:
+            if (not was_day_one) and self.hours_awake >= 22.0 and self.sleep_ticks_today == 0 and eff_action != SLEEP:
                 self.sleep_last_night = 0.0
+                self.sleep_debt = clamp(self.sleep_debt + 6.0, 0.0, 10.0)
+                self.rolling_sleep = clamp(self.rolling_sleep * 0.78, 3.0, 12.0)
             self.sleep_ticks_today = 0
 
-            w_short = max(0.0, self.cfg["dailyWorkTargetHours"] - self.work_today)
+            d1_scale = clamp(day_awake_span / 11.0, 0.0, 1.0) if was_day_one else 1.0
+            eff_work_t = self.cfg["dailyWorkTargetHours"] * d1_scale
+            w_short = max(0.0, eff_work_t - self.work_today)
             if w_short > 0.15:
                 self.obligation_debt = clamp(self.obligation_debt + w_short * 18.0, 0.0, 100.0)
                 reward -= w_short * 4.0
-            else:
+            elif (not was_day_one) or d1_scale >= 0.5:
                 work_hit = True
                 self.obligation_debt = clamp(self.obligation_debt - 22.0, 0.0, 100.0)
-                reward += 3.5
+                reward += 3.5 * d1_scale
 
-            eff_chores_t = min(self.cfg["dailyChoresTargetHours"], 1.0) if was_day_one else self.cfg["dailyChoresTargetHours"]
+            eff_chores_t = min(self.cfg["dailyChoresTargetHours"] * d1_scale, 1.0) if was_day_one else self.cfg["dailyChoresTargetHours"]
             c_short = max(0.0, eff_chores_t - self.chores_today)
             if c_short > 0.35:
                 self.chores_debt = clamp(self.chores_debt + c_short * 15.0, 0.0, 100.0)
                 reward -= c_short * 1.6
-            else:
+            elif (not was_day_one) or d1_scale >= 0.5:
                 self.chores_debt = clamp(self.chores_debt - 18.0, 0.0, 100.0)
-                reward += 1.0
+                reward += 1.0 * d1_scale
 
             min_sl = clamp(self.dna.get("avgSleepHours", 9.1) - 0.85, 7.25, 8.5)
-            max_sl = clamp(self.dna.get("avgSleepHours", 9.1) + 0.65, 9.0, 10.0)
+            max_sl = clamp(self.dna.get("avgSleepHours", 9.1) + 0.85, 9.0, 10.5)
             if self.sleep_last_night < min_sl:
                 self.burnout = clamp(self.burnout + (min_sl - self.sleep_last_night) * 4.5, 0.0, 100.0)
                 reward -= (min_sl - self.sleep_last_night) * 2.3
@@ -619,15 +659,6 @@ class LifeTwinEnv:
                 self.dopamine_habit = clamp(self.dopamine_habit + (self.dopamine_today - 0.75) * 0.022, 0.0, 1.0)
                 reward -= (self.dopamine_today - 0.75) * 0.8
 
-            if self.overdraft_today < 2.0 and self.sleep_last_night >= 7.0:
-                prev_m = self.macro_will
-                self.macro_will = clamp(self.macro_will + (6.0 if self.cns_coma else 5.0), 0.0, 100.0)
-                self.burnout = clamp(self.burnout - 5.5, 0.0, 100.0)
-                if self.cns_coma:
-                    reward += (self.macro_will - prev_m) * 0.55
-            elif self.overdraft_today > 4.0:
-                reward -= self.overdraft_today * (0.55 if self.cns_coma else 0.30)
-
             if self.macro_will < self.cfg["comaEnterThreshold"]:
                 self.cns_coma = True
                 reward -= 5.0
@@ -640,13 +671,15 @@ class LifeTwinEnv:
             if self.sleep_last_night < 7.0:
                 next_mc = self._compute_mood_ceiling()
                 self.mood = clamp(self.mood - (7.0 - self.sleep_last_night) * 4.0, 8.0, next_mc)
+            clean_day = 1.0 if (self.breaks_today == 0 and self.dopamine_today <= 0.25 and self.overdraft_today <= 2.5) else 0.0
+            self.rolling_clean_ratio = clamp(self.rolling_clean_ratio * 0.78 + clean_day * 0.22, 0.0, 1.0)
             self.work_today = 0.0
             self.practice_today = 0.0
             self.chores_today = 0.0
             self.dopamine_today = 0.0
+            self.awake_hours_today = 0.0
             self.meals_today = 0
             self.breaks_today = 0
-            self.overdraft_today = 0.0
 
         done = self.total_practice >= self.cfg["goalHours"]
         return self.observe(), reward, done, {

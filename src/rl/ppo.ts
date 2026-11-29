@@ -524,9 +524,14 @@ export class MaskablePPOAgent {
           : 70 + rng() * 30;
     const lowMoodRoll = rng();
     const initMood = lowMoodRoll < 0.25 ? 10 + rng() * 18 : undefined;
-    const wakeHourBase = (dna.preferredSleepStartHour + dna.avgSleepHours) % 24;
-    const initAwake = rng() * 10.5;
-    const startHour = (wakeHourBase + initAwake + (rng() - 0.5) * 1.2 + 24) % 24;
+    // Domain-randomize wake schedule across ALL 24 hours (00:00..23:45) + rolling multi-day sleep debt & momentum
+    // so the trained Master PPO never overfits to a fixed wall-clock bedtime!
+    const wakeHourBase = rng() * 24;
+    const initAwake = rng() * 14.0;
+    const startHour = (wakeHourBase + initAwake + 24) % 24;
+    const initSleepDebt = rng() < 0.35 ? rng() * 4.5 : 0;
+    const initRollingSleep = clamp(dna.avgSleepHours - initSleepDebt * 0.4 + (rng() - 0.5) * 1.2, 6.0, 10.2);
+    const initCleanRatio = clamp(initHabit * 0.6 + (1 - initDopa) * 0.35 + (rng() - 0.5) * 0.3, 0.05, 1.0);
     let state = createInitialState(config, {
       initialHabit: initHabit,
       initialDopamineHabit: clamp(initDopa, 0, 0.95),
@@ -534,6 +539,9 @@ export class MaskablePPOAgent {
       initialMood: initMood,
       initialSatiety: initAwake < 1.2 ? 62 + rng() * 14 : 32 + rng() * 52,
       initialHoursAwake: initAwake,
+      initialSleepDebtHours: initSleepDebt,
+      initialRollingSleepHours: initRollingSleep,
+      initialRollingCleanDayRatio: initCleanRatio,
       startHour,
     });
 
@@ -597,7 +605,7 @@ export class MaskablePPOAgent {
         state = createInitialState(config, {
           initialHabit: 0.08,
           initialDopamineHabit: dna.initialDopamineHabit,
-          startHour: wakeHourBase,
+          startHour: rng() * 24,
         });
       }
     }

@@ -45,7 +45,7 @@ interface StageCheckpoint {
   sampledHistory: TrainingTelemetryPoint[];
 }
 
-const NUM_WORKERS = 4;
+const NUM_WORKERS = 3;
 const HIDDEN_DIM = 48;
 const STAGE_FILE = path.resolve(process.cwd(), '.tmp_ppo_stage1.json');
 const stageArg = process.argv.find((a) => a.startsWith('--stage='));
@@ -112,12 +112,12 @@ function averageIntoAgent(agent: MaskablePPOAgent, packs: WeightPack[]) {
 }
 
 async function main() {
-  // Warmup: 40 rounds * 4 * 1,536 = 245,760 steps (~7.0 virtual years)
-  // Main:   284 rounds * 4 * 6,144 = 6,979,584 steps (~199.2 virtual years)
-  // Total:  324 rounds = 7,225,344 steps = 75,264 virtual days ≈ 206.2 virtual years!
+  // Warmup: 40 rounds * 3 * 2,048 = 245,760 steps (~7.0 virtual years)
+  // Main:   379 rounds * 3 * 6,144 = 6,985,728 steps (~199.4 virtual years)
+  // Total:  419 rounds = 7,231,488 steps = 75,328 virtual days ≈ 206.4 virtual years!
   const warmupRounds = 40;
-  const totalRounds = 324;
-  const midStageRound = 182; // ~106.6 virtual years at end of Stage 1
+  const totalRounds = 419;
+  const midStageRound = 230;
 
   let masterAgent = new MaskablePPOAgent(HIDDEN_DIM, 20261129);
   let startRound = 1;
@@ -192,7 +192,7 @@ async function main() {
     const cosLr = 0.14 + 0.86 * 0.5 * (1 + Math.cos(Math.PI * progress));
     const roundParams: PPOHyperParams = {
       ...DEFAULT_PPO_PARAMS,
-      rolloutSteps: isWarmup ? 1536 : 6144,
+      rolloutSteps: isWarmup ? 2048 : 6144,
       ppoEpochs: isWarmup ? 2 : 1,
       miniBatchSize: 128,
       learningRate: 0.0028 * cosLr,
@@ -243,7 +243,7 @@ async function main() {
       actionShares,
     };
 
-    if (r === 1 || r % 2 === 0 || r === totalRounds) {
+    if (r === 1 || r % 3 === 0 || r === totalRounds) {
       sampledHistory.push(pt);
     }
 
@@ -255,25 +255,49 @@ async function main() {
       epochMid = masterAgent.toSerializedModel(`Эпоха 30 · Ученик (~${yrs} вирт. лет)`);
     }
 
-    if (r >= 130 && (r % 25 === 0 || r === endRound)) {
+    if (r >= 160 && (r % 30 === 0 || r === endRound)) {
       const yrs = Math.round(totalSteps / TICKS_PER_DAY / 365);
       const candidate = masterAgent.toSerializedModel(`Гроссмейстер PPO (Раунд ${r})`);
-      const evalCamp = runLifeCampaign({ type: 'ppo', model: candidate, deterministic: false }, config, dna, {
+      const evalNightOwl = runLifeCampaign({ type: 'ppo', model: candidate, deterministic: false }, config, dna, {
         maxDays: 90,
         seed: 1337,
         sampleEveryDays: 30,
+        startHour: 13.4,
       });
+      const evalMorning = runLifeCampaign({ type: 'ppo', model: candidate, deterministic: false }, config, dna, {
+        maxDays: 60,
+        seed: 2026,
+        sampleEveryDays: 30,
+        startHour: 7.5,
+      });
+      const evalEvening = runLifeCampaign({ type: 'ppo', model: candidate, deterministic: false }, config, dna, {
+        maxDays: 60,
+        seed: 4096,
+        sampleEveryDays: 30,
+        startHour: 19.5,
+      });
+      const avgPrac =
+        (evalNightOwl.avgPracticePerDay + evalMorning.avgPracticePerDay + evalEvening.avgPracticePerDay) / 3;
+      const avgWork =
+        (evalNightOwl.workCompletionRate + evalMorning.workCompletionRate + evalEvening.workCompletionRate) / 3;
+      const avgComaDays = (evalNightOwl.comaDays + evalMorning.comaDays + evalEvening.comaDays) / 3;
+      const totalBreaksAll = evalNightOwl.totalBreaks + evalMorning.totalBreaks + evalEvening.totalBreaks;
       const sleepHrs = (actionShares[0] ?? 0) * 24;
       const choresHrs = ((actionShares[5] ?? 0) + (actionShares[6] ?? 0)) * 24;
       const sleepPenalty = sleepHrs < 7.8 ? (7.8 - sleepHrs) * 10 : 0;
       const choresPenalty = choresHrs < dna.dailyChoresHours - 0.35 ? (dna.dailyChoresHours - choresHrs) * 8 : 0;
-      const comaEscapeBonus = evalCamp.comaExitDay !== null ? Math.max(0, 30 - evalCamp.comaExitDay) * 0.8 : -40;
+      const scoreComaExit = (d: number | null) => (d !== null ? Math.max(0, 30 - d) * 0.8 : -40);
+      const comaEscapeBonus =
+        (scoreComaExit(evalNightOwl.comaExitDay) +
+          scoreComaExit(evalMorning.comaExitDay) +
+          scoreComaExit(evalEvening.comaExitDay)) /
+        3;
       const campScore =
-        evalCamp.avgPracticePerDay * 14 +
-        evalCamp.workCompletionRate * 45 +
+        avgPrac * 14 +
+        avgWork * 45 +
         comaEscapeBonus -
-        evalCamp.comaDays * 1.4 -
-        evalCamp.totalBreaks * 0.5 -
+        avgComaDays * 1.4 -
+        totalBreaksAll * 0.35 -
         sleepPenalty -
         choresPenalty +
         meanReward * 0.25;
@@ -287,9 +311,9 @@ async function main() {
       }
       const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
       console.log(
-        `[EVAL] Rnd ${String(r).padStart(3)}/${totalRounds} (${yrs}y, ${elapsed}s) | prac/d=${evalCamp.avgPracticePerDay.toFixed(2)}h (m1=${evalCamp.month1PracticePerDay.toFixed(2)}h->after=${evalCamp.detoxedPracticePerDay.toFixed(2)}h, detoxD=${evalCamp.detoxCompleteDay ?? '-'}, comaExitD=${evalCamp.comaExitDay ?? '-'}) | work=${Math.round(evalCamp.workCompletionRate * 100)}% | sleep=${sleepHrs.toFixed(1)}h | chores=${choresHrs.toFixed(2)}h | breaks90d=${evalCamp.totalBreaks} | coma=${evalCamp.comaDays}d | score=${campScore.toFixed(1)}`
+        `[EVAL] Rnd ${String(r).padStart(3)}/${totalRounds} (${yrs}y, ${elapsed}s) | prac(13h/07h/19h)=${evalNightOwl.avgPracticePerDay.toFixed(2)}/${evalMorning.avgPracticePerDay.toFixed(2)}/${evalEvening.avgPracticePerDay.toFixed(2)}h | comaExit=${evalNightOwl.comaExitDay ?? '-'}/${evalMorning.comaExitDay ?? '-'}/${evalEvening.comaExitDay ?? '-'} | work=${Math.round(avgWork * 100)}% | sleep=${sleepHrs.toFixed(1)}h | score=${campScore.toFixed(1)}`
       );
-    } else if (r === 1 || r % 35 === 0) {
+    } else if (r === 1 || r % 45 === 0) {
       const yrs = (totalSteps / TICKS_PER_DAY / 365).toFixed(1);
       const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
       const sleepHrs = (actionShares[0] ?? 0) * 24;

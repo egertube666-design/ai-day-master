@@ -50,19 +50,28 @@ export function runLifeCampaign(
   policy: { type: 'ppo'; model: SerializedModel; deterministic?: boolean } | { type: 'heroic' },
   config: PhysicsConfig,
   dna: CalibratedDNA,
-  options?: { maxDays?: number; seed?: number; sampleEveryDays?: number; initialMacroWill?: number }
+  options?: {
+    maxDays?: number;
+    seed?: number;
+    sampleEveryDays?: number;
+    initialMacroWill?: number;
+    startHour?: number;
+    initialSleepDebtHours?: number;
+  }
 ): CampaignSummary {
   const maxDays = options?.maxDays ?? 730; // up to 2 years
   const sampleEveryDays = options?.sampleEveryDays ?? 10;
   const rng = createRng(options?.seed ?? 1337);
   const agent = policy.type === 'ppo' ? MaskablePPOAgent.fromSerializedModel(policy.model) : null;
+  const defaultWakeHour = ((dna.preferredSleepStartHour + dna.avgSleepHours) % 24 + 24) % 24;
 
   let state: SimState = createInitialState(config, {
     initialHabit: 0.08,
     initialDopamineHabit: dna.initialDopamineHabit,
     initialMacroWill: options?.initialMacroWill ?? 12,
     initialPracticeHours: 34.82,
-    startHour: 0,
+    initialSleepDebtHours: options?.initialSleepDebtHours ?? 0,
+    startHour: options?.startHour ?? defaultWakeHour,
   });
 
   const samples: CampaignDaySample[] = [];

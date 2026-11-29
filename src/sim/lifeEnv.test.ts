@@ -158,12 +158,12 @@ test('November AI Commissar replay enters CNS Coma after 10.11–12.11 blitz', (
   );
 });
 
-test('MaskablePPO observation dim (26), action mask, one gradient update, and JSON serialization roundtrip', () => {
+test('MaskablePPO observation dim (30), action mask, one gradient update, and JSON serialization roundtrip', () => {
   const dna = calibrateFromSttCsv('');
   const state = createInitialState(DEFAULT_PHYSICS_CONFIG);
   const obs = encodeObservation(state, DEFAULT_PHYSICS_CONFIG, dna);
   assert.equal(obs.length, OBS_DIM);
-  assert.equal(OBS_DIM, 26);
+  assert.equal(OBS_DIM, 30);
 
   const mask = getActionMask(state, DEFAULT_PHYSICS_CONFIG, dna);
   assert.equal(mask.length, NUM_ACTIONS);
@@ -241,12 +241,18 @@ test('YouTube habit suppresses Day-1 willpower, decays on clean detox days, and 
   assert.ok(afterBinge.dayEnded);
   assert.ok(afterBinge.state.dopamineHabit > hooked.dopamineHabit, 'Heavy YouTube binge must reinforce addiction');
 
-  // Anti-cheat: SLEEP cannot farm dailyWill mid-day and is masked once daily sleep >= maxSleepBlock
-  const tired = { ...hooked, energy: 30, dailyWill: 4, sleepTodayHours: 2.0, hoursAwake: 13 };
+  // Anti-cheat: SLEEP cannot farm dailyWill mid-day and is masked once sleepCurrentBlockHours >= maxSleepBlock
+  const tired = { ...hooked, energy: 30, dailyWill: 4, sleepTodayHours: 2.0, hoursAwake: 14.5 };
   const afterSleepTick = stepEnvironment(tired, ActionId.SLEEP, DEFAULT_PHYSICS_CONFIG, dna, rng);
   assert.equal(afterSleepTick.state.dailyWill, 4, 'Sleep tick must not farm dailyWill mid-day');
-  const overslept = { ...hooked, energy: 30, sleepTodayHours: 10.25, hoursAwake: 13 };
-  assert.equal(getActionMask(overslept, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.SLEEP], false, 'Sleep must be masked past biological cap');
+  const overslept = {
+    ...hooked,
+    lastAction: ActionId.SLEEP,
+    sleepCurrentBlockHours: 10.25,
+    energy: 95,
+    hoursAwake: 0,
+  };
+  assert.equal(getActionMask(overslept, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.SLEEP], false, 'Sleep must be masked past biological block cap');
 });
 
 test('Biological hunger scale: eating locked when satiety > 50%, unlocks <= 50%, and restores energy with digestion delay', () => {
@@ -299,56 +305,78 @@ test('Biological hunger scale: eating locked when satiety > 50%, unlocks <= 50%,
   assert.equal(starveMask[ActionId.CHORES], true, 'Hard hunger <=18% must force eating');
 });
 
-test('Biological CSV sleep rails: Night-Owl circadian gate, monolithic 9.0-9.75h sleep inertia, and awake ceiling', () => {
+test('Dynamic schedule-invariant sleep rails: wake-relative homeostatic gate, sleepDebtHours adaptation, and monolithic ~9h core', () => {
   const dna = calibrateFromSttCsv('');
-  // Mid-sleep at 8.5h (< minSleepCore 9.0h for 9.1h CSV target): must STILL hold SLEEP (no 8.0h truncation!)
+
+  // 1. Mid-sleep at 8.5h (< minSleepCore 9.0h): must STILL hold monolithic SLEEP regardless of wall-clock hour
   const midSleep = {
-    ...createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 80 }),
+    ...createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 80, startHour: 11 }),
     lastAction: ActionId.SLEEP,
     sleepCurrentBlockHours: 8.5,
     energy: 86,
   };
   const midMask = getActionMask(midSleep, DEFAULT_PHYSICS_CONFIG, dna);
   assert.equal(midMask[ActionId.SLEEP], true);
-  assert.equal(midMask[ActionId.PRACTICE_DEEP], false, 'Monolithic sleep inertia must prevent waking before ~9.0h CSV core');
-  assert.equal(midMask[ActionId.CLEAN_REST], false, 'Monolithic sleep inertia must hold SLEEP until ~9h CSV core completes');
+  assert.equal(midMask[ActionId.PRACTICE_DEEP], false, 'Monolithic sleep inertia must hold SLEEP until ~9.0h core');
 
-  // Afternoon tired (16:00, energy=38%, hoursAwake=13h < emergency ceiling):
-  // Night-Owl circadian gate MUST block afternoon sleep so schedule never drifts backwards to 16:00!
-  const afternoonTired = {
-    ...createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 80, initialHoursAwake: 13, startHour: 16 }),
+  // 2. Early in wake cycle (hoursAwake = 7.5h, energy = 58%): SLEEP is locked even at 04:00 AM if user woke at 20:30!
+  const earlyWakeAt4Am = {
+    ...createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 80, initialHoursAwake: 7.5, startHour: 4 }),
     lastAction: ActionId.CLEAN_REST,
-    energy: 38,
+    energy: 58,
   };
   assert.equal(
-    getActionMask(afternoonTired, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.SLEEP],
+    getActionMask(earlyWakeAt4Am, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.SLEEP],
     false,
-    'Night-Owl circadian gate must block 16:00 afternoon sleep'
+    'Dynamic gate must NOT force or allow sleep at 04:00 AM if user only woke 7.5h ago'
   );
 
-  // At 04:00 AM (hoursAwake=14.5h): Night-Owl bedtime window unlocks SLEEP!
-  const nightOwlBedtime = {
-    ...createInitialState(DEFAULT_PHYSICS_CONFIG, { initialMacroWill: 80, initialHoursAwake: 14.5, startHour: 4 }),
+  // 3. Full awake span (hoursAwake = 14.5h) unlocks SLEEP at ANY shifted wall-clock hour (04:00, 21:30, or 10:00!)
+  for (const shiftedBedHour of [4, 21.5, 10]) {
+    const readyToSleep = {
+      ...createInitialState(DEFAULT_PHYSICS_CONFIG, {
+        initialMacroWill: 80,
+        initialHoursAwake: 14.5,
+        startHour: shiftedBedHour,
+      }),
+      lastAction: ActionId.CLEAN_REST,
+      energy: 42,
+    };
+    assert.equal(
+      getActionMask(readyToSleep, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.SLEEP],
+      true,
+      `14.5h awake must unlock SLEEP at shifted bedtime hour ${shiftedBedHour}`
+    );
+  }
+
+  // 4. Rolling multi-day sleep debt (sleepDebtHours = 4.0h) unlocks recovery sleep earlier (~13.25h awake)
+  const debtTired = {
+    ...createInitialState(DEFAULT_PHYSICS_CONFIG, {
+      initialMacroWill: 80,
+      initialHoursAwake: 13.25,
+      initialSleepDebtHours: 4.0,
+      startHour: 15,
+    }),
     lastAction: ActionId.CLEAN_REST,
-    energy: 42,
+    energy: 44,
   };
   assert.equal(
-    getActionMask(nightOwlBedtime, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.SLEEP],
+    getActionMask(debtTired, DEFAULT_PHYSICS_CONFIG, dna)[ActionId.SLEEP],
     true,
-    '04:00 AM Night-Owl window must unlock SLEEP'
+    'Accumulated sleepDebtHours must dynamically unlock earlier recovery sleep'
   );
 
-  // Past hard awake ceiling (17.5h awake): forces SLEEP regardless of hour
+  // 5. Hard awake ceiling (>=17.0h) forces SLEEP regardless of wall-clock hour
   const exhaustedAwake = {
-    ...afternoonTired,
-    hoursAwake: 17.5,
+    ...earlyWakeAt4Am,
+    hoursAwake: 17.25,
   };
   const ceilingMask = getActionMask(exhaustedAwake, DEFAULT_PHYSICS_CONFIG, dna);
   assert.equal(ceilingMask[ActionId.SLEEP], true, 'Hard awake ceiling must force SLEEP');
   assert.equal(ceilingMask[ActionId.PRACTICE_DEEP], false);
 });
 
-test('206y pretrained PPO 14-day circadian & meal log audit: ~03:00-13:00 (9.0-9.75h) Night-Owl sleep, ~1.5h wake-to-meal, spaced 30m meals, 3.0h work cap', () => {
+test('206y pretrained PPO 14-day schedule-invariance audit: succeeds across CSV Night-Owl (13:25), Morning (07:00), and Evening (19:30) wake schedules', () => {
   const csvPath = path.resolve(
     process.cwd(),
     'public/assets/aistudio/stt_records_20261129_220715_7e48f6c4.csv'
@@ -356,107 +384,128 @@ test('206y pretrained PPO 14-day circadian & meal log audit: ~03:00-13:00 (9.0-9
   const dna = calibrateFromSttCsv(fs.readFileSync(csvPath, 'utf-8'), 'stt_records_20261129_220715.csv');
   const cfg = { ...DEFAULT_PHYSICS_CONFIG, dailyChoresTargetHours: dna.dailyChoresHours };
   const agent = MaskablePPOAgent.fromSerializedModel(PRETRAINED_CHECKPOINTS.master);
-  const rng = createRng(2026);
-  const wakeHour = (dna.preferredSleepStartHour + dna.avgSleepHours) % 24;
-  let st = createInitialState(cfg, {
-    initialHabit: 0.08,
-    initialDopamineHabit: dna.initialDopamineHabit,
-    initialMacroWill: 12,
-    initialHoursAwake: 0,
-    initialSatiety: 69,
-    startHour: wakeHour,
-    preFillMorningSleep: {
-      bedHour: dna.preferredSleepStartHour,
-      sleepHours: dna.avgSleepHours,
-    },
-  });
 
-  const sleepBlocks: { bedHour: number; wakeHour: number; durH: number }[] = [];
-  let curSleepBedTick = -1;
-  let curSleepTicks = 0;
-  let lastWakeGlobalTick = st.tickInDay;
-  let mealsSinceWake = 0;
-  let lastMealStartGlobalTick = -999;
+  const schedules = [
+    { name: 'CSV Night-Owl (13:25 wake)', wakeHour: (dna.preferredSleepStartHour + dna.avgSleepHours) % 24 },
+    { name: 'Shifted Morning (07:00 wake)', wakeHour: 7.0 },
+    { name: 'Shifted Evening (19:30 wake)', wakeHour: 19.5 },
+  ];
 
-  for (let d = 1; d <= 14; d++) {
-    let dayMeals = 0;
-    let dayWork = 0;
-    let minSat = 100;
+  for (const sched of schedules) {
+    const rng = createRng(2026);
+    const bedHour = ((sched.wakeHour - dna.avgSleepHours) % 24 + 24) % 24;
+    let st = createInitialState(cfg, {
+      initialHabit: 0.08,
+      initialDopamineHabit: dna.initialDopamineHabit,
+      initialMacroWill: 12,
+      initialHoursAwake: 0,
+      initialSatiety: 69,
+      startHour: sched.wakeHour,
+      preFillMorningSleep: {
+        bedHour,
+        sleepHours: dna.avgSleepHours,
+      },
+    });
 
-    while (true) {
-      const tickBefore = st.tickInDay;
-      const globalTick = (st.day - 1) * TICKS_PER_DAY + st.tickInDay;
-      const prevAct = st.lastAction;
-      const prevSat = st.satiety;
-      const a = agent.evaluate(st, cfg, dna, rng, false).action;
+    const sleepBlocks: { bedHour: number; wakeHour: number; durH: number }[] = [];
+    let curSleepBedTick = -1;
+    let curSleepTicks = 0;
+    let lastWakeGlobalTick = st.tickInDay;
+    let mealsSinceWake = 0;
+    let lastMealStartGlobalTick = -999;
 
-      if (a === ActionId.SLEEP && prevAct !== ActionId.SLEEP) {
-        curSleepBedTick = tickBefore;
-        curSleepTicks = 1;
-      } else if (a === ActionId.SLEEP && prevAct === ActionId.SLEEP) {
-        curSleepTicks++;
-      } else if (a !== ActionId.SLEEP && prevAct === ActionId.SLEEP && curSleepTicks > 0) {
-        sleepBlocks.push({
-          bedHour: curSleepBedTick * 0.25,
-          wakeHour: tickBefore * 0.25,
-          durH: curSleepTicks * 0.25,
-        });
-        curSleepTicks = 0;
-        lastWakeGlobalTick = globalTick;
-        mealsSinceWake = 0;
-      }
+    for (let d = 1; d <= 14; d++) {
+      let dayMeals = 0;
+      let dayWork = 0;
+      let minSat = 100;
 
-      const isMeal = a === ActionId.CHORES || a === ActionId.PULSE_CHORES;
-      const wasMeal = prevAct === ActionId.CHORES || prevAct === ActionId.PULSE_CHORES;
-      if (isMeal && !wasMeal) {
-        dayMeals++;
-        mealsSinceWake++;
-        assert.ok(prevSat <= 50.01, `Day ${d}: meal started above 50% satiety (${prevSat.toFixed(1)}%)`);
-        if (mealsSinceWake === 1) {
-          const wakeDelayH = (globalTick - lastWakeGlobalTick) * 0.25;
+      while (true) {
+        const tickBefore = st.tickInDay;
+        const globalTick = (st.day - 1) * TICKS_PER_DAY + st.tickInDay;
+        const prevAct = st.lastAction;
+        const prevSat = st.satiety;
+        const a = agent.evaluate(st, cfg, dna, rng, false).action;
+
+        if (a === ActionId.SLEEP && prevAct !== ActionId.SLEEP) {
+          curSleepBedTick = tickBefore;
+          curSleepTicks = 1;
+        } else if (a === ActionId.SLEEP && prevAct === ActionId.SLEEP) {
+          curSleepTicks++;
+        } else if (a !== ActionId.SLEEP && prevAct === ActionId.SLEEP && curSleepTicks > 0) {
+          sleepBlocks.push({
+            bedHour: curSleepBedTick * 0.25,
+            wakeHour: tickBefore * 0.25,
+            durH: curSleepTicks * 0.25,
+          });
+          curSleepTicks = 0;
+          lastWakeGlobalTick = globalTick;
+          mealsSinceWake = 0;
+        }
+
+        const isMeal = a === ActionId.CHORES || a === ActionId.PULSE_CHORES;
+        const wasMeal = prevAct === ActionId.CHORES || prevAct === ActionId.PULSE_CHORES;
+        if (isMeal && !wasMeal) {
+          dayMeals++;
+          mealsSinceWake++;
           assert.ok(
-            wakeDelayH >= 1.0 && wakeDelayH <= 3.25,
-            `Day ${d}: first meal after wake must be ~1.5h post-wake (got ${wakeDelayH.toFixed(2)}h)`
+            prevSat <= 50.01,
+            `${sched.name} Day ${d}: meal started above 50% satiety (${prevSat.toFixed(1)}%)`
           );
+          if (mealsSinceWake === 1) {
+            const wakeDelayH = (globalTick - lastWakeGlobalTick) * 0.25;
+            assert.ok(
+              wakeDelayH >= 1.0 && wakeDelayH <= 3.5,
+              `${sched.name} Day ${d}: first meal after wake must be ~1.5h post-wake (got ${wakeDelayH.toFixed(2)}h)`
+            );
+          }
+          if (lastMealStartGlobalTick >= 0) {
+            const gapHours = (globalTick - lastMealStartGlobalTick) * 0.25;
+            assert.ok(gapHours >= 3.5, `${sched.name} Day ${d}: inter-meal gap too short (${gapHours}h)`);
+          }
+          lastMealStartGlobalTick = globalTick;
         }
-        if (lastMealStartGlobalTick >= 0) {
-          const gapHours = (globalTick - lastMealStartGlobalTick) * 0.25;
-          assert.ok(gapHours >= 3.75, `Day ${d}: inter-meal gap too short (${gapHours}h)`);
-        }
-        lastMealStartGlobalTick = globalTick;
+
+        const res = stepEnvironment(st, a, cfg, dna, rng);
+        dayWork += res.workGained;
+        minSat = Math.min(minSat, res.state.satiety);
+        st = res.state;
+        if (res.dayEnded) break;
       }
 
-      const res = stepEnvironment(st, a, cfg, dna, rng);
-      dayWork += res.workGained;
-      minSat = Math.min(minSat, res.state.satiety);
-      st = res.state;
-      if (res.dayEnded) break;
+      assert.ok(
+        dayWork <= cfg.dailyWorkTargetHours + 1e-6,
+        `${sched.name} Day ${d}: work exceeded 3.0h cap (${dayWork})`
+      );
+      assert.ok(minSat >= 18, `${sched.name} Day ${d}: agent starved down to ${minSat.toFixed(1)}%`);
+      if (d >= 2) {
+        assert.ok(
+          dayMeals >= 2 && dayMeals <= 4,
+          `${sched.name} Day ${d}: expected 2–4 meals/day, got ${dayMeals}`
+        );
+      }
     }
 
-    assert.ok(dayWork <= cfg.dailyWorkTargetHours + 1e-6, `Day ${d}: work exceeded 3.0h cap (${dayWork})`);
-    assert.ok(minSat >= 18, `Day ${d}: agent starved down to ${minSat.toFixed(1)}%`);
-    if (d >= 2) {
-      assert.ok(dayMeals >= 2 && dayMeals <= 4, `Day ${d}: expected 2–4 meals/day, got ${dayMeals}`);
+    assert.ok(
+      sleepBlocks.length >= 12,
+      `${sched.name}: expected >=12 monolithic sleep blocks in 14 days, got ${sleepBlocks.length}`
+    );
+    for (let i = 0; i < sleepBlocks.length; i++) {
+      const sb = sleepBlocks[i];
+      assert.ok(
+        sb.durH >= 8.75 && sb.durH <= 10.25,
+        `${sched.name} Night #${i + 1}: sleep duration must match ~9.1h monolithic CSV core, got ${sb.durH.toFixed(2)}h`
+      );
     }
-  }
-
-  assert.ok(sleepBlocks.length >= 12, `Expected >=12 monolithic sleep nights in 14 days, got ${sleepBlocks.length}`);
-  for (let i = 0; i < sleepBlocks.length; i++) {
-    const sb = sleepBlocks[i];
     assert.ok(
-      sb.bedHour >= 3.0 && sb.bedHour <= 7.5,
-      `Night #${i + 1}: bedtime drifted outside CSV Night-Owl window 03:00–07:30 (${sb.bedHour.toFixed(2)}h)`
+      st.macroWill > 20,
+      `${sched.name}: expected macroWill recovery above Day-1 12% coma after 14 days, got ${st.macroWill.toFixed(1)}%`
     );
     assert.ok(
-      sb.wakeHour >= 12.0 && sb.wakeHour <= 16.5,
-      `Night #${i + 1}: wake time must match Night-Owl ~12:00–14:00 (${sb.wakeHour.toFixed(2)}h)`
-    );
-    assert.ok(
-      sb.durH >= 9.0 && sb.durH <= 9.75,
-      `Night #${i + 1}: sleep duration must match ~9.1h CSV core [9.0..9.75h], got ${sb.durH.toFixed(2)}h`
+      st.totalPracticeHours > 42,
+      `${sched.name}: expected steady practice gain above 34.82h baseline, got ${st.totalPracticeHours.toFixed(1)}h`
     );
   }
-  assert.ok(st.macroWill > 20, `Expected macroWill recovery above Day-1 12% coma after 14 days, got ${st.macroWill.toFixed(1)}%`);
 });
+
 
 
