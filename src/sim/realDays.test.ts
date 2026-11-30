@@ -14,6 +14,7 @@ import {
   createEmptyRealDay,
   extractCalibrationCheckinsFromRealDays,
   findMissedSlotIndices,
+  getEffectiveDaySleepHours,
   isValidDateKey,
   reconstructRealDayStateAtSlot,
   shiftDateKey,
@@ -196,4 +197,34 @@ test('.gitignore keeps data/real_days/ and data/experiments/ tracked for git pus
   assert.equal(res['dist/index.html'], true, 'dist/ build output must remain gitignored');
   assert.equal(res['debug.log'], true, '*.log files must remain gitignored');
 });
+
+test('Space-separated wakeTimeHm normalizes cleanly and sleepHoursOverride feeds rolling sleep debt & reconstruction', () => {
+  const dna = buildFallbackDNA();
+  const cfg = { ...DEFAULT_PHYSICS_CONFIG, morningCapMode: 'auto_db' as const, autoMorningCapRatio: 1.0 };
+
+  const validated = validateBatchSlotsPayload({
+    dateKey: '2026-11-30',
+    slotIndices: [58], // 14:30
+    actionId: ActionId.PULSE_WORK,
+    wakeTimeHm: '14 30', // space instead of colon!
+    sleepHoursOverride: 6.5, // 6h 30m slept without needing to paint sleep slots
+  });
+  assert.equal(validated.ok, true);
+  if (!validated.ok) return;
+  assert.equal(validated.data.wakeTimeHm, '14:30');
+  assert.equal(validated.data.sleepHoursOverride, 6.5);
+
+  const day = applyBatchSlotsToDay(createEmptyRealDay('2026-11-30'), validated.data);
+  assert.equal(day.wakeTimeHm, '14:30');
+  assert.equal(getEffectiveDaySleepHours(day), 6.5);
+
+  const rolling = computeRollingHistoryFromRealDays([day], 9.1);
+  assert.equal(rolling.rollingSleepHours7d, 6.5);
+  assert.equal(rolling.rollingSleepDebtHours, 2.6);
+
+  const snap = reconstructRealDayStateAtSlot(day, 58, cfg, dna, rolling);
+  assert.equal(snap.state.sleepLastNightHours, 6.5);
+  assert.equal(snap.state.sleepTodayHours, 6.5);
+});
+
 

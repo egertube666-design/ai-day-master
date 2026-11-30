@@ -93,22 +93,191 @@ export const DAILY_CALIBRATION_TARGET_CHECKINS = 20; // 20 * 15m = 5.0h daily ce
 export const DAILY_CALIBRATION_MIN_HOURS = 2.0; // 8 * 15m = 1 completed core block
 
 /**
- * Parses an exact "HH:MM" wake-up time string into fractional hours [0, 24).
+ * Parses a wake-up time string into fractional hours [0, 24).
+ * Accepts colon, space(s), dot, comma, dash, semicolon, or compact 3-4 digits:
+ *   "13:20", "13 20", "9 30", "13.20", "13,20", "13-20", "13;20", "1320", "930", "13"
  */
-export function parseWakeTimeHm(hhmm: string): number | null {
-  if (typeof hhmm !== 'string') return null;
-  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
-  if (!m) return null;
-  const h = Number(m[1]);
-  const min = Number(m[2]);
-  if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
-    return null;
+export function parseWakeTimeHm(raw: string): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // 1) Separated H and M: colon, space(s), dot, comma, dash, semicolon
+  const sepMatch = /^(\d{1,2})[:\s.,;-]+(\d{1,2})$/.exec(trimmed);
+  if (sepMatch) {
+    const h = Number(sepMatch[1]);
+    const min = Number(sepMatch[2]);
+    if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+      return null;
+    }
+    return h + min / 60;
   }
-  return h + min / 60;
+
+  // 2) Compact 3 or 4 digits ("930" -> 09:30, "1320" -> 13:20)
+  const compactMatch = /^(\d{1,2})(\d{2})$/.exec(trimmed);
+  if (compactMatch) {
+    const h = Number(compactMatch[1]);
+    const min = Number(compactMatch[2]);
+    if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+      return null;
+    }
+    return h + min / 60;
+  }
+
+  // 3) Bare hour ("13" or "13:" or "13 ")
+  const hourOnlyMatch = /^(\d{1,2})[:\s.,;-]?$/.exec(trimmed);
+  if (hourOnlyMatch) {
+    const h = Number(hourOnlyMatch[1]);
+    if (!Number.isInteger(h) || h < 0 || h > 23) {
+      return null;
+    }
+    return h;
+  }
+
+  return null;
 }
 
 /**
- * Computes hours awake from an exact "HH:MM" wake-up time and reference Date,
+ * Formats fractional clock hours [0, 24) or flexible wake input into canonical "HH:MM".
+ */
+export function normalizeWakeTimeHm(raw: string): string | null {
+  const parsed = parseWakeTimeHm(raw);
+  if (parsed === null) return null;
+  const totalMin = ((Math.round(parsed * 60) % 1440) + 1440) % 1440;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+/**
+ * Live input formatter for 24h HH:MM fields:
+ * Converts space (and .,;-) immediately into ':' while preserving natural Backspace deletion.
+ */
+export function formatLiveTimeColonInput(raw: string, prev: string = ''): string {
+  // Allow clean Backspace over a trailing ':' (e.g. "13:" -> "13")
+  if (prev.endsWith(':') && raw === prev.slice(0, -1)) {
+    return raw;
+  }
+
+  const allowed = raw.replace(/[^\d:\s.,;-]/g, '');
+  const withColon = allowed.replace(/[:\s.,;-]+/g, ':');
+  const firstColon = withColon.indexOf(':');
+
+  if (firstColon !== -1) {
+    const hPart = withColon.slice(0, firstColon).replace(/\D/g, '').slice(0, 2);
+    const mPart = withColon.slice(firstColon + 1).replace(/\D/g, '').slice(0, 2);
+    if (!hPart) return '';
+    const paddedH = hPart.length === 1 && Number(hPart) <= 9 ? hPart.padStart(2, '0') : hPart;
+    return `${paddedH}:${mPart}`;
+  }
+
+  const digits = withColon.replace(/\D/g, '');
+  if (digits.length >= 4) {
+    return `${digits.slice(0, 2)}:${digits.slice(2, 4)}`;
+  }
+  return digits.slice(0, 4);
+}
+
+/**
+ * Parses sleep duration into fractional hours [0, 18].
+ * Understands space as colon ("8 30" -> 8.5h, "7 45" -> 7.75h),
+ * colon ("8:30" -> 8.5h), compact 3-4 digits ("830" -> 8.5h),
+ * decimal hours ("8.5" / "8,5" -> 8.5h), and whole hours ("9" -> 9.0h).
+ */
+export function parseSleepDurationHours(raw: string): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  // 1) H and M separated by colon, space(s), or semicolon ("8 30", "8:30", "07 45")
+  const hmMatch = /^(\d{1,2})[:\s;]+(\d{1,2})$/.exec(trimmed);
+  if (hmMatch) {
+    const h = Number(hmMatch[1]);
+    const min = Number(hmMatch[2]);
+    if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 18 || min < 0 || min > 59) {
+      return null;
+    }
+    const total = h + min / 60;
+    return total <= 18 ? Number(total.toFixed(2)) : null;
+  }
+
+  // 2) Decimal hours with dot or comma ("8.5", "8,5", "9.1")
+  const decMatch = /^(\d{1,2})[.,](\d{1,2})$/.exec(trimmed);
+  if (decMatch) {
+    const val = Number(`${decMatch[1]}.${decMatch[2]}`);
+    if (!Number.isFinite(val) || val < 0 || val > 18) return null;
+    return Number(val.toFixed(2));
+  }
+
+  // 3) Compact 3-4 digits ("830" -> 8:30, "1015" -> 10:15)
+  const compactMatch = /^(\d{1,2})(\d{2})$/.exec(trimmed);
+  if (compactMatch) {
+    const h = Number(compactMatch[1]);
+    const min = Number(compactMatch[2]);
+    if (!Number.isInteger(h) || !Number.isInteger(min) || h < 0 || h > 18 || min < 0 || min > 59) {
+      return null;
+    }
+    const total = h + min / 60;
+    return total <= 18 ? Number(total.toFixed(2)) : null;
+  }
+
+  // 4) Whole hours ("8" or "8:" or "8 ")
+  const wholeMatch = /^(\d{1,2})[:\s.,;]?$/.exec(trimmed);
+  if (wholeMatch) {
+    const h = Number(wholeMatch[1]);
+    if (!Number.isInteger(h) || h < 0 || h > 18) return null;
+    return h;
+  }
+
+  return null;
+}
+
+/**
+ * Formats fractional sleep hours (e.g. 8.5 -> "8:30", 7.75 -> "7:45") as H:MM.
+ */
+export function formatSleepDurationHm(hours: number): string {
+  const clamped = Math.max(0, Math.min(18, Number.isFinite(hours) ? hours : 0));
+  const totalMin = Math.round(clamped * 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `${h}:${String(m).padStart(2, '0')}`;
+}
+
+/**
+ * Live input formatter for sleep duration:
+ * Converts Space or ';' immediately into ':' (so "8 30" types as "8:30"),
+ * while also allowing '.' or ',' for decimal entry ("8.5").
+ */
+export function formatLiveSleepDurationInput(raw: string, prev: string = ''): string {
+  if ((prev.endsWith(':') || prev.endsWith('.')) && raw === prev.slice(0, -1)) {
+    return raw;
+  }
+  const cleaned = raw.replace(/[^\d:\s;.,]/g, '').replace(/[\s;]+/g, ':').replace(/,/g, '.');
+  const colonIdx = cleaned.indexOf(':');
+  if (colonIdx !== -1) {
+    const hPart = cleaned.slice(0, colonIdx).replace(/\D/g, '').slice(0, 2);
+    const mPart = cleaned.slice(colonIdx + 1).replace(/\D/g, '').slice(0, 2);
+    return hPart ? `${hPart}:${mPart}` : '';
+  }
+  const dotIdx = cleaned.indexOf('.');
+  if (dotIdx !== -1) {
+    const hPart = cleaned.slice(0, dotIdx).replace(/\D/g, '').slice(0, 2);
+    const dPart = cleaned.slice(dotIdx + 1).replace(/\D/g, '').slice(0, 2);
+    return hPart ? `${hPart}.${dPart}` : '';
+  }
+  const digits = cleaned.replace(/\D/g, '');
+  if (digits.length >= 3) {
+    const h = Number(digits.slice(0, digits.length - 2));
+    const m = Number(digits.slice(-2));
+    if (h <= 18 && m <= 59) {
+      return `${digits.slice(0, digits.length - 2)}:${digits.slice(-2)}`;
+    }
+  }
+  return digits.slice(0, 4);
+}
+
+/**
+ * Computes hours awake from a wake-up time string and reference Date,
  * wrapping cleanly across midnight (e.g. woke at 13:15, now 02:45 -> 13.5h awake).
  */
 export function computeHoursAwakeFromWakeTime(hhmm: string, now: Date = new Date()): number {
@@ -116,7 +285,8 @@ export function computeHoursAwakeFromWakeTime(hhmm: string, now: Date = new Date
   if (wakeHours === null) return 0;
   const nowHours = now.getHours() + now.getMinutes() / 60;
   const diff = (nowHours - wakeHours + 24) % 24;
-  return Math.max(0, Math.min(22, Math.round(diff * 10) / 10));
+  if (diff > 20) return 0;
+  return Math.max(0, Math.min(20, Math.round(diff * 10) / 10));
 }
 
 export interface DailyCalibrationQuest {

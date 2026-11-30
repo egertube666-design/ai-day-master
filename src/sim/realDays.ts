@@ -1,5 +1,5 @@
 import { ActionId, CalibratedDNA, NUM_ACTIONS, PhysicsConfig, SimState, TICKS_PER_DAY } from './types';
-import { borgToPct, ExperimentCheckin, isValidBorgScore } from './experiments';
+import { borgToPct, ExperimentCheckin, isValidBorgScore, normalizeWakeTimeHm } from './experiments';
 import {
   computeHabitFromPracticeHours,
   computeRestedDailyWillCap,
@@ -45,6 +45,7 @@ export interface RealDayRecord {
   dateKey: string; // YYYY-MM-DD
   updatedAt: string;
   wakeTimeHm: string | null;
+  sleepHoursOverride?: number | null;
   dayNote: string;
   slots: (RealDaySlot | null)[]; // length 96
   stats: RealDayStats;
@@ -54,6 +55,7 @@ export interface RealDayIndexRow {
   dateKey: string;
   updatedAt: string;
   wakeTimeHm: string | null;
+  sleepHoursOverride?: number | null;
   dayNote: string;
   stats: RealDayStats;
 }
@@ -94,6 +96,7 @@ export interface ValidatedBatchSlotsPayload {
   actionId: ActionId;
   source: 'live' | 'retroactive';
   wakeTimeHm?: string | null;
+  sleepHoursOverride?: number | null;
   dayNote?: string;
   startBorg?: BorgPointInput | null;
   endBorg?: BorgPointInput | null;
@@ -118,6 +121,19 @@ export function isValidHm24(val: unknown): val is string {
   return typeof val === 'string' && HM_RE.test(val.trim());
 }
 
+export function isValidSleepHoursOverride(val: unknown): val is number {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 18;
+}
+
+export function getEffectiveDaySleepHours(
+  day: Pick<RealDayRecord, 'sleepHoursOverride' | 'stats'>
+): number {
+  if (isValidSleepHoursOverride(day.sleepHoursOverride) && day.sleepHoursOverride > 0) {
+    return Number(day.sleepHoursOverride.toFixed(2));
+  }
+  return day.stats.sleepHours;
+}
+
 export function slotIndexToHm(slot: number): string {
   const clamped = Math.max(0, Math.min(TICKS_PER_DAY - 1, Math.floor(slot)));
   const totalMin = clamped * 15;
@@ -139,11 +155,12 @@ export function slotRangeToLabel(slots: number[]): string {
 }
 
 export function hmToSlotIndex(hm: string): number | null {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(hm.trim());
+  const normalized = normalizeWakeTimeHm(hm);
+  if (!normalized) return null;
+  const m = /^(\d{2}):(\d{2})$/.exec(normalized);
   if (!m) return null;
   const h = Number(m[1]);
   const min = Number(m[2]);
-  if (h < 0 || h > 23 || min < 0 || min > 59) return null;
   return Math.max(0, Math.min(TICKS_PER_DAY - 1, Math.floor((h * 60 + min) / 15)));
 }
 
@@ -279,12 +296,17 @@ export function computeRealDayStats(slots: (RealDaySlot | null)[]): RealDayStats
   };
 }
 
-export function createEmptyRealDay(dateKey: string, wakeTimeHm: string | null = null): RealDayRecord {
+export function createEmptyRealDay(
+  dateKey: string,
+  wakeTimeHm: string | null = null,
+  sleepHoursOverride: number | null = null
+): RealDayRecord {
   const slots = new Array<RealDaySlot | null>(TICKS_PER_DAY).fill(null);
   return {
     dateKey,
     updatedAt: new Date().toISOString(),
-    wakeTimeHm,
+    wakeTimeHm: wakeTimeHm ? normalizeWakeTimeHm(wakeTimeHm) : null,
+    sleepHoursOverride,
     dayNote: '',
     slots,
     stats: computeRealDayStats(slots),
@@ -343,10 +365,25 @@ export function validateBatchSlotsPayload(
   if (obj.wakeTimeHm !== undefined) {
     if (obj.wakeTimeHm === null || obj.wakeTimeHm === '') {
       wakeTimeHm = null;
-    } else if (isValidHm24(obj.wakeTimeHm)) {
-      wakeTimeHm = obj.wakeTimeHm.trim();
+    } else if (typeof obj.wakeTimeHm === 'string') {
+      const normalized = normalizeWakeTimeHm(obj.wakeTimeHm);
+      if (!normalized) {
+        return { ok: false, error: 'Время подъёма wakeTimeHm должно быть в формате ЧЧ:ММ или ЧЧ ММ.' };
+      }
+      wakeTimeHm = normalized;
     } else {
-      return { ok: false, error: 'Время подъёма wakeTimeHm должно быть в формате ЧЧ:ММ.' };
+      return { ok: false, error: 'Время подъёма wakeTimeHm должно быть строкой ЧЧ:ММ.' };
+    }
+  }
+
+  let sleepHoursOverride: number | null | undefined = undefined;
+  if (obj.sleepHoursOverride !== undefined) {
+    if (obj.sleepHoursOverride === null) {
+      sleepHoursOverride = null;
+    } else if (isValidSleepHoursOverride(obj.sleepHoursOverride)) {
+      sleepHoursOverride = Number(obj.sleepHoursOverride.toFixed(2));
+    } else {
+      return { ok: false, error: 'Длительность сна должна быть от 0 до 18 часов.' };
     }
   }
 
@@ -365,6 +402,7 @@ export function validateBatchSlotsPayload(
       actionId: actionId as ActionId,
       source,
       wakeTimeHm,
+      sleepHoursOverride,
       dayNote,
       startBorg: startCheck.point,
       endBorg: endCheck.point,
@@ -403,6 +441,8 @@ export function applyBatchSlotsToDay(
     dateKey: day.dateKey,
     updatedAt: nowIso,
     wakeTimeHm: payload.wakeTimeHm !== undefined ? payload.wakeTimeHm : day.wakeTimeHm,
+    sleepHoursOverride:
+      payload.sleepHoursOverride !== undefined ? payload.sleepHoursOverride : (day.sleepHoursOverride ?? null),
     dayNote: payload.dayNote !== undefined ? payload.dayNote : day.dayNote,
     slots: nextSlots,
     stats: computeRealDayStats(nextSlots),
@@ -433,11 +473,11 @@ export function clearSlotsOnDay(
  * Feeds directly into the Live 206-Year PPO Advisor so recommendations adapt to multi-day history.
  */
 export function computeRollingHistoryFromRealDays(
-  days: Pick<RealDayRecord, 'dateKey' | 'stats'>[],
+  days: Pick<RealDayRecord, 'dateKey' | 'sleepHoursOverride' | 'stats'>[],
   targetSleepHours = 9.1
 ): RollingRealHistorySummary {
   const nonEmpty = days
-    .filter((d) => d.stats.loggedSlots > 0)
+    .filter((d) => d.stats.loggedSlots > 0 || getEffectiveDaySleepHours(d) > 0)
     .sort((a, b) => b.dateKey.localeCompare(a.dateKey));
 
   if (nonEmpty.length === 0) {
@@ -465,16 +505,16 @@ export function computeRollingHistoryFromRealDays(
   }
 
   const recent7 = nonEmpty.slice(0, 7);
-  const sleepDays = recent7.filter((d) => d.stats.sleepHours >= 3.0);
+  const sleepDays = recent7.filter((d) => getEffectiveDaySleepHours(d) >= 3.0);
   const rollingSleepHours7d =
     sleepDays.length > 0
-      ? sleepDays.reduce((s, d) => s + d.stats.sleepHours, 0) / sleepDays.length
+      ? sleepDays.reduce((s, d) => s + getEffectiveDaySleepHours(d), 0) / sleepDays.length
       : targetSleepHours;
 
   // Rolling sleep debt accumulates shortfalls over recent sleep-logged days (decayed)
   let sleepDebt = 0;
   for (const d of [...sleepDays].reverse()) {
-    const diff = targetSleepHours - d.stats.sleepHours;
+    const diff = targetSleepHours - getEffectiveDaySleepHours(d);
     sleepDebt = Math.max(0, Math.min(10, sleepDebt * 0.75 + diff));
   }
 
@@ -609,6 +649,11 @@ export function reconstructRealDayStateAtSlot(
     (rollingHistory?.totalPracticeHoursAllTime ?? day.stats.practiceHours) - day.stats.practiceHours
   );
   const startDayTotalPractice = 34.82 + priorDaysPractice;
+  const effectiveSleepLastNight =
+    getEffectiveDaySleepHours(day) > 0
+      ? getEffectiveDaySleepHours(day)
+      : (rollingHistory?.rollingSleepHours7d ?? dna.avgSleepHours);
+
   const st = createInitialState(personalConfig, {
     initialPracticeHours: startDayTotalPractice,
     initialHabit: computeHabitFromPracticeHours(startDayTotalPractice, personalConfig),
@@ -620,6 +665,7 @@ export function reconstructRealDayStateAtSlot(
     initialRollingCleanDayRatio: rollingHistory?.rollingCleanDayRatio7d ?? 0.5,
     startHour: 0,
   });
+  st.sleepLastNightHours = effectiveSleepLastNight;
 
   const fullTankCap = computeRestedDailyWillCap(st.habit, personalConfig, st.dopamineHabit);
   const autoRatio = Math.max(0.3, Math.min(1.0, personalConfig.autoMorningCapRatio ?? 1.0));
@@ -691,13 +737,16 @@ export function reconstructRealDayStateAtSlot(
   const upToStats = computeRealDayStats(day.slots.map((s, idx) => (idx <= clampedSlot ? s : null)));
 
   const cumulativePracticeAtSlot = Number((startDayTotalPractice + upToStats.practiceHours).toFixed(2));
+  const displaySleepHours =
+    upToStats.sleepHours > 0 ? upToStats.sleepHours : (getEffectiveDaySleepHours(day) > 0 ? getEffectiveDaySleepHours(day) : 0);
   cur = {
     ...cur,
     tickInDay: clampedSlot,
     workTodayHours: upToStats.workHours,
     practiceTodayHours: upToStats.practiceHours,
     choresTodayHours: upToStats.mealChoresHours,
-    sleepTodayHours: upToStats.sleepHours,
+    sleepTodayHours: displaySleepHours,
+    sleepLastNightHours: effectiveSleepLastNight,
     dopamineTodayHours: upToStats.youtubeHours,
     mealsToday: upToStats.mealsCount,
     todaySchedule: fullSchedule,

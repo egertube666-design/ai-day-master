@@ -9,8 +9,13 @@ import {
   DAILY_CALIBRATION_TARGET_CHECKINS,
   DAILY_CALIBRATION_TARGET_HOURS,
   describeMoodFrom100,
+  formatLiveSleepDurationInput,
+  formatLiveTimeColonInput,
+  formatSleepDurationHm,
   isValidBorgScore,
   isValidSafeId,
+  normalizeWakeTimeHm,
+  parseSleepDurationHours,
   parseWakeTimeHm,
   validateCheckinPayload,
   validateSessionPayload,
@@ -35,20 +40,55 @@ test('Borg CR10 / 0-10 NRS validates 0.5 steps and maps cleanly to 0..100', () =
   assert.equal(describeMoodFrom100(95).labelRu, 'ЭКСТАЗ');
 });
 
-test('Exact HH:MM wake-up time parser and cross-midnight hoursAwake calculation', () => {
+test('Wake-up time and sleep duration parsers accept spaces as colons, decimals, and live keystrokes', () => {
   assert.equal(parseWakeTimeHm('13:30'), 13.5);
-  assert.equal(parseWakeTimeHm('04:15'), 4.25);
+  assert.equal(parseWakeTimeHm('13 30'), 13.5);
+  assert.equal(parseWakeTimeHm('9 15'), 9.25);
+  assert.equal(parseWakeTimeHm('04 15'), 4.25);
+  assert.equal(parseWakeTimeHm('13.45'), 13.75);
+  assert.equal(parseWakeTimeHm('1320'), 13 + 20 / 60);
+  assert.equal(parseWakeTimeHm('930'), 9.5);
+  assert.equal(parseWakeTimeHm('14'), 14);
   assert.equal(parseWakeTimeHm('25:00'), null);
+  assert.equal(parseWakeTimeHm('25 00'), null);
   assert.equal(parseWakeTimeHm('12:60'), null);
+  assert.equal(parseWakeTimeHm('12 60'), null);
   assert.equal(parseWakeTimeHm('abc'), null);
 
-  // Same-day wake: woke at 13:15, now 17:45 -> 4.5h awake
-  const afternoon = new Date(2026, 10, 29, 17, 45, 0);
-  assert.equal(computeHoursAwakeFromWakeTime('13:15', afternoon), 4.5);
+  assert.equal(normalizeWakeTimeHm('13 20'), '13:20');
+  assert.equal(normalizeWakeTimeHm('9 05'), '09:05');
+  assert.equal(normalizeWakeTimeHm('14'), '14:00');
+  assert.equal(normalizeWakeTimeHm('930'), '09:30');
 
-  // Night-owl cross-midnight: woke at 13:20, now 02:50 AM -> 13.5h awake
+  // Live space-to-colon keystroke conversion + clean Backspace
+  assert.equal(formatLiveTimeColonInput('14 ', '14'), '14:');
+  assert.equal(formatLiveTimeColonInput('9 ', '9'), '09:');
+  assert.equal(formatLiveTimeColonInput('13 20', ''), '13:20');
+  assert.equal(formatLiveTimeColonInput('14', '14:'), '14');
+
+  // Sleep duration parser: space as colon ("8 30" -> 8.5), colon, decimal, compact
+  assert.equal(parseSleepDurationHours('8 30'), 8.5);
+  assert.equal(parseSleepDurationHours('8:30'), 8.5);
+  assert.equal(parseSleepDurationHours('7 45'), 7.75);
+  assert.equal(parseSleepDurationHours('8.5'), 8.5);
+  assert.equal(parseSleepDurationHours('8,5'), 8.5);
+  assert.equal(parseSleepDurationHours('830'), 8.5);
+  assert.equal(parseSleepDurationHours('9'), 9);
+  assert.equal(parseSleepDurationHours('22:00'), null);
+  assert.equal(formatSleepDurationHm(8.5), '8:30');
+  assert.equal(formatSleepDurationHm(7.75), '7:45');
+  assert.equal(formatLiveSleepDurationInput('8 ', '8'), '8:');
+  assert.equal(formatLiveSleepDurationInput('8 30', ''), '8:30');
+  assert.equal(formatLiveSleepDurationInput('8,5', '8'), '8.5');
+  assert.equal(formatLiveSleepDurationInput('8', '8:'), '8');
+
+  // Same-day wake: woke at 13 15 (space), now 17:45 -> 4.5h awake
+  const afternoon = new Date(2026, 10, 29, 17, 45, 0);
+  assert.equal(computeHoursAwakeFromWakeTime('13 15', afternoon), 4.5);
+
+  // Night-owl cross-midnight: woke at 13 20 (space), now 02:50 AM -> 13.5h awake
   const lateNight = new Date(2026, 10, 30, 2, 50, 0);
-  assert.equal(computeHoursAwakeFromWakeTime('13:20', lateNight), 13.5);
+  assert.equal(computeHoursAwakeFromWakeTime('13 20', lateNight), 13.5);
 });
 
 test('Every calibration protocol has exact 15-min slot math and 5.0h daily ceiling', () => {

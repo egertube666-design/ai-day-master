@@ -10,6 +10,7 @@ import {
   ExperimentsSummaryResponse,
   getTodayDateKey,
   isValidSafeId,
+  normalizeWakeTimeHm,
   validateCheckinPayload,
   validateSessionPayload,
 } from './src/sim/experiments';
@@ -22,7 +23,7 @@ import {
   extractCalibrationCheckinsFromRealDays,
   hmToSlotIndex,
   isValidDateKey,
-  isValidHm24,
+  isValidSleepHoursOverride,
   RealDayIndexRow,
   RealDayRecord,
   RealDaysSummaryResponse,
@@ -124,10 +125,14 @@ async function readRealDayOrEmpty(dateKey: string): Promise<RealDayRecord> {
     const parsed = JSON.parse(raw) as RealDayRecord;
     if (parsed && isValidDateKey(parsed.dateKey) && Array.isArray(parsed.slots)) {
       const normalizedSlots = Array.from({ length: TICKS_PER_DAY }, (_, i) => parsed.slots[i] ?? null);
+      const normWake = typeof parsed.wakeTimeHm === 'string' ? normalizeWakeTimeHm(parsed.wakeTimeHm) : null;
       return {
         dateKey: parsed.dateKey,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-        wakeTimeHm: isValidHm24(parsed.wakeTimeHm) ? parsed.wakeTimeHm : null,
+        wakeTimeHm: normWake,
+        sleepHoursOverride: isValidSleepHoursOverride(parsed.sleepHoursOverride)
+          ? Number(parsed.sleepHoursOverride.toFixed(2))
+          : null,
         dayNote: typeof parsed.dayNote === 'string' ? parsed.dayNote.slice(0, 500) : '',
         slots: normalizedSlots,
         stats: computeRealDayStats(normalizedSlots),
@@ -176,6 +181,7 @@ async function saveRealDayAndRebuildIndex(record: RealDayRecord): Promise<{
     dateKey: d.dateKey,
     updatedAt: d.updatedAt,
     wakeTimeHm: d.wakeTimeHm,
+    sleepHoursOverride: d.sleepHoursOverride ?? null,
     dayNote: d.dayNote,
     stats: d.stats,
   }));
@@ -214,6 +220,7 @@ async function ensureRealDaysIndexSeeded(): Promise<void> {
       dateKey: d.dateKey,
       updatedAt: d.updatedAt,
       wakeTimeHm: d.wakeTimeHm,
+      sleepHoursOverride: d.sleepHoursOverride ?? null,
       dayNote: d.dayNote,
       stats: d.stats,
     }));
@@ -271,6 +278,7 @@ async function buildRealDaysSummaryPayload(): Promise<RealDaysSummaryResponse> {
     dateKey: d.dateKey,
     updatedAt: d.updatedAt,
     wakeTimeHm: d.wakeTimeHm,
+    sleepHoursOverride: d.sleepHoursOverride ?? null,
     dayNote: d.dayNote,
     stats: d.stats,
   }));
@@ -416,17 +424,36 @@ async function startServer() {
 
       await fs.appendFile(CHECKINS_FILE, `${JSON.stringify(checkin)}\n`, 'utf-8');
 
-      // Also stamp the current 15-min slot in data/real_days/YYYY-MM-DD.json so real-day statistics stay unified!
+      // Also stamp the target 15-min slot in data/real_days/YYYY-MM-DD.json so real-day statistics stay unified!
+      const rawBody = (req.body ?? {}) as Record<string, unknown>;
+      const targetDateKey = isValidDateKey(rawBody.dateKey) ? rawBody.dateKey : todayKey;
       const nowHm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-      const liveSlotIdx = hmToSlotIndex(nowHm) ?? 0;
-      const existingDay = await readRealDayOrEmpty(todayKey);
+      const liveSlotIdx =
+        typeof rawBody.slotIndex === 'number' &&
+        Number.isInteger(rawBody.slotIndex) &&
+        rawBody.slotIndex >= 0 &&
+        rawBody.slotIndex < TICKS_PER_DAY
+          ? rawBody.slotIndex
+          : (hmToSlotIndex(nowHm) ?? 0);
+      const normWake =
+        typeof rawBody.wakeTimeHm === 'string' && rawBody.wakeTimeHm.trim()
+          ? normalizeWakeTimeHm(rawBody.wakeTimeHm)
+          : undefined;
+      const normSleep = isValidSleepHoursOverride(rawBody.sleepHoursOverride)
+        ? Number(rawBody.sleepHoursOverride.toFixed(2))
+        : undefined;
+
+      const existingDay = await readRealDayOrEmpty(targetDateKey);
       const updatedDay = applyBatchSlotsToDay(
         existingDay,
         {
-          dateKey: todayKey,
+          dateKey: targetDateKey,
           slotIndices: [liveSlotIdx],
           actionId: check.data.actualActionId,
           source: 'live',
+          wakeTimeHm: normWake !== null ? normWake : undefined,
+          sleepHoursOverride: normSleep,
+          dayNote: check.data.note ? check.data.note : undefined,
           startBorg: {
             energyBorg: check.data.energyBorg,
             dailyWillBorg: check.data.dailyWillBorg,
@@ -442,7 +469,7 @@ async function startServer() {
         },
         nowIso
       );
-      await saveRealDayAndRebuildIndex(updatedDay);
+      const { allDays, indexRows } = await saveRealDayAndRebuildIndex(updatedDay);
 
       // Update or initialize session metadata file
       let session: ExperimentSession;
@@ -477,7 +504,10 @@ async function startServer() {
         completedQuestIdsToday: progress.completedQuestIdsToday,
         totalXpToday: progress.totalXpToday,
         savedTo: 'data/experiments/checkins.jsonl',
-        realDayFile: `data/real_days/${todayKey}.json`,
+        realDayFile: `data/real_days/${targetDateKey}.json`,
+        realDay: updatedDay,
+        days: indexRows,
+        rollingHistory: computeRollingHistoryFromRealDays(allDays),
       });
     } catch {
       res.status(500).json({ error: 'Ошибка сохранения чек-ина в data/experiments/.' });
@@ -591,13 +621,31 @@ async function startServer() {
     if (body.wakeTimeHm !== undefined) {
       if (body.wakeTimeHm === null || body.wakeTimeHm === '') {
         wakeTimeHm = null;
-      } else if (isValidHm24(body.wakeTimeHm)) {
-        wakeTimeHm = body.wakeTimeHm.trim();
+      } else if (typeof body.wakeTimeHm === 'string') {
+        const normalized = normalizeWakeTimeHm(body.wakeTimeHm);
+        if (!normalized) {
+          res.status(400).json({ error: 'Время подъёма должно быть в формате ЧЧ:ММ или ЧЧ ММ.' });
+          return;
+        }
+        wakeTimeHm = normalized;
       } else {
         res.status(400).json({ error: 'Время подъёма должно быть в формате ЧЧ:ММ.' });
         return;
       }
     }
+
+    let sleepHoursOverride: number | null | undefined = undefined;
+    if (body.sleepHoursOverride !== undefined) {
+      if (body.sleepHoursOverride === null) {
+        sleepHoursOverride = null;
+      } else if (isValidSleepHoursOverride(body.sleepHoursOverride)) {
+        sleepHoursOverride = Number(body.sleepHoursOverride.toFixed(2));
+      } else {
+        res.status(400).json({ error: 'Длительность сна должна быть от 0 до 18 часов.' });
+        return;
+      }
+    }
+
     const dayNote = typeof body.dayNote === 'string' ? body.dayNote.trim().slice(0, 500) : undefined;
 
     try {
@@ -606,6 +654,8 @@ async function startServer() {
         ...existing,
         updatedAt: new Date().toISOString(),
         wakeTimeHm: wakeTimeHm !== undefined ? wakeTimeHm : existing.wakeTimeHm,
+        sleepHoursOverride:
+          sleepHoursOverride !== undefined ? sleepHoursOverride : (existing.sleepHoursOverride ?? null),
         dayNote: dayNote !== undefined ? dayNote : existing.dayNote,
       };
       const { savedFile, allDays, indexRows } = await saveRealDayAndRebuildIndex(updated);
@@ -616,7 +666,7 @@ async function startServer() {
         rollingHistory: computeRollingHistoryFromRealDays(allDays),
       });
     } catch {
-      res.status(500).json({ error: 'Не удалось сохранить заметку дня.' });
+      res.status(500).json({ error: 'Не удалось сохранить параметры дня.' });
     }
   });
 
