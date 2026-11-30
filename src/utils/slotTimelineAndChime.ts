@@ -52,40 +52,84 @@ export function computeLiveSlotCursor(nowMs: number = Date.now()): LiveSlotCurso
   };
 }
 
+import { hmToSlotIndex, RealDayRecord } from '../sim/realDays';
+
+/**
+ * Smart target slot resolver for Today:
+ * - If `previousCompletedSlot` (after wakeTimeHm) is still EMPTY (`null`), targets `[previousCompletedSlot]` (`Прошлый`)
+ *   so the user never forgets to stamp the just-finished 15m block.
+ * - As soon as `previousCompletedSlot` IS logged (including right after saving `Прошлый`!), automatically switches
+ *   selection to `[nowSlot]` (`Сейчас`)!
+ */
+export function resolveSmartAutoSlotOnToday(params: {
+  day?: Pick<RealDayRecord, 'slots' | 'wakeTimeHm'> | null;
+  wakeTimeHm?: string | null;
+  nowMs?: number;
+}): number[] {
+  const cursor = computeLiveSlotCursor(params.nowMs ?? Date.now());
+  if (!params.day) {
+    return [cursor.previousCompletedSlot];
+  }
+  const effectiveWakeHm = params.day.wakeTimeHm ?? params.wakeTimeHm ?? null;
+  const wakeSlot = effectiveWakeHm ? (hmToSlotIndex(effectiveWakeHm) ?? 0) : 0;
+  const prevSlot = cursor.previousCompletedSlot;
+  const prevIsUnloggedAfterWake =
+    cursor.nowSlot > wakeSlot && prevSlot >= wakeSlot && !params.day.slots[prevSlot];
+
+  if (prevIsUnloggedAfterWake) {
+    return [prevSlot];
+  }
+  return [cursor.nowSlot];
+}
+
 /**
  * Returns the initial selected slots when opening the daily timeline:
- * On today's date, automatically selects the previous completed 15-minute slot (`[previousCompletedSlot]`).
+ * On today's date, selects `Прошлый` if empty, or `Сейчас` if `Прошлый` was already logged!
  */
 export function computeAutoSelectedSlotsOnEntry(
   isViewingToday: boolean,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  day?: Pick<RealDayRecord, 'slots' | 'wakeTimeHm'> | null,
+  wakeTimeHm?: string | null
 ): number[] {
   if (!isViewingToday) return [];
+  if (day) {
+    return resolveSmartAutoSlotOnToday({ day, wakeTimeHm, nowMs });
+  }
   const { previousCompletedSlot } = computeLiveSlotCursor(nowMs);
   return [previousCompletedSlot];
 }
 
 /**
- * Determines whether `selectedSlots` should automatically snap to the latest completed 15-minute slot
- * when a 15-minute boundary crosses or when the user returns to the tab.
+ * Determines whether `selectedSlots` should automatically snap to the smart target slot (`Прошлый` when unlogged,
+ * or `Сейчас` once `Прошлый` is logged) when a 15-minute boundary crosses or day slots update.
  */
 export function resolveAutoTargetSlotsOnTick(params: {
   isViewingToday: boolean;
   isAutoSingleSlotMode: boolean;
   currentSelectedSlots: number[];
   nowMs: number;
+  day?: Pick<RealDayRecord, 'slots' | 'wakeTimeHm'> | null;
+  wakeTimeHm?: string | null;
 }): number[] | null {
   if (!params.isViewingToday || !params.isAutoSingleSlotMode) {
     return null;
   }
-  const { previousCompletedSlot } = computeLiveSlotCursor(params.nowMs);
+  const target = params.day
+    ? resolveSmartAutoSlotOnToday({
+        day: params.day,
+        wakeTimeHm: params.wakeTimeHm,
+        nowMs: params.nowMs,
+      })[0]
+    : computeLiveSlotCursor(params.nowMs).previousCompletedSlot;
+
   if (
     params.currentSelectedSlots.length === 1 &&
-    params.currentSelectedSlots[0] === previousCompletedSlot
+    params.currentSelectedSlots[0] === target
   ) {
     return null; // Unchanged
   }
-  return [previousCompletedSlot];
+  return [target];
 }
 
 /**

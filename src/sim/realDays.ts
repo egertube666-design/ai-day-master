@@ -1,12 +1,15 @@
 import { ActionId, CalibratedDNA, NUM_ACTIONS, PhysicsConfig, SimState, TICKS_PER_DAY } from './types';
-import { borgToPct, ExperimentCheckin, isValidBorgScore, normalizeWakeTimeHm } from './experiments';
+import { borgToPct, coerceSoftBorgScore, ExperimentCheckin, isValidBorgScore, normalizeWakeTimeHm, roundBorg } from './experiments';
 import {
   computeHabitFromPracticeHours,
   computeRestedDailyWillCap,
   createInitialState,
   createRng,
+  encodeObservation,
+  getActionMask,
   stepEnvironment,
 } from './lifeEnv';
+import type { PersonalReplaySample } from '../rl/ppo';
 
 export interface DayNoteEntry {
   id: string;
@@ -37,8 +40,9 @@ export interface RealDayStats {
   sleepHours: number;
   workHours: number; // effective work hours (WORK_DEEP 1.0x, WORK_SHALLOW 0.85x, PULSE_WORK 0.75x)
   rawWorkHours: number;
-  practiceHours: number; // effective practice hours (PRACTICE_DEEP 1.0x, PULSE_WORK 0.33x, PULSE_CHORES 0.22x)
+  practiceHours: number; // effective practice hours (PRACTICE_DEEP 1.0x, DHYANA 0.40x, PULSE_WORK 0.33x, PULSE_CHORES 0.22x)
   rawPracticeHours: number;
+  dhyanaHours: number;
   mealChoresHours: number;
   mealsCount: number;
   cleanRestHours: number;
@@ -56,6 +60,7 @@ export interface RealDayRecord {
   updatedAt: string;
   wakeTimeHm: string | null;
   sleepHoursOverride?: number | null;
+  workDoneForToday?: boolean;
   dayNote: string;
   notesLog?: DayNoteEntry[];
   slots: (RealDaySlot | null)[]; // length 96
@@ -67,6 +72,7 @@ export interface RealDayIndexRow {
   updatedAt: string;
   wakeTimeHm: string | null;
   sleepHoursOverride?: number | null;
+  workDoneForToday?: boolean;
   dayNote: string;
   notesCount?: number;
   stats: RealDayStats;
@@ -91,6 +97,7 @@ export interface RealDaysSummaryResponse {
   gitTracked: boolean;
   todayDateKey: string;
   todayRecord: RealDayRecord;
+  allDays?: RealDayRecord[];
   days: RealDayIndexRow[];
   rollingHistory: RollingRealHistorySummary;
 }
@@ -189,8 +196,8 @@ export function shiftDateKey(dateKey: string, deltaDays: number): string {
   return `${yy}-${mm}-${dd}`;
 }
 
-function roundHalfBorg(val: number): number {
-  return Math.max(0, Math.min(10, Math.round(val * 2) / 2));
+function roundBorgStep(val: number): number {
+  return roundBorg(val);
 }
 
 export function computeRealDayStats(slots: (RealDaySlot | null)[]): RealDayStats {
@@ -200,6 +207,7 @@ export function computeRealDayStats(slots: (RealDaySlot | null)[]): RealDayStats
   let rawWorkSlots = 0;
   let practiceHours = 0;
   let rawPracticeSlots = 0;
+  let dhyanaSlots = 0;
   let mealChoresSlots = 0;
   let mealsCount = 0;
   let cleanRestSlots = 0;
@@ -266,6 +274,11 @@ export function computeRealDayStats(slots: (RealDaySlot | null)[]): RealDayStats
       case ActionId.CHEAP_DOPAMINE:
         youtubeSlots++;
         break;
+      case ActionId.DHYANA:
+        dhyanaSlots++;
+        practiceHours += 0.25 * 0.4;
+        rawPracticeSlots++;
+        break;
     }
 
     if (s.energyBorg !== null && Number.isFinite(s.energyBorg)) {
@@ -298,6 +311,7 @@ export function computeRealDayStats(slots: (RealDaySlot | null)[]): RealDayStats
     rawWorkHours: Number((rawWorkSlots * 0.25).toFixed(2)),
     practiceHours: Number(practiceHours.toFixed(2)),
     rawPracticeHours: Number((rawPracticeSlots * 0.25).toFixed(2)),
+    dhyanaHours: Number((dhyanaSlots * 0.25).toFixed(2)),
     mealChoresHours: Number((mealChoresSlots * 0.25).toFixed(2)),
     mealsCount,
     cleanRestHours: Number((cleanRestSlots * 0.25).toFixed(2)),
@@ -452,10 +466,10 @@ function validateOptionalBorgPoint(raw: unknown): { ok: true; point: BorgPointIn
   if (raw === null || raw === undefined) return { ok: true, point: null };
   if (typeof raw !== 'object') return { ok: false, error: 'Некорректный блок ощущений Borg.' };
   const obj = raw as Record<string, unknown>;
-  if (!isValidBorgScore(obj.energyBorg)) return { ok: false, error: 'energyBorg: ожидается 0..10 с шагом 0.5.' };
-  if (!isValidBorgScore(obj.dailyWillBorg)) return { ok: false, error: 'dailyWillBorg: ожидается 0..10 с шагом 0.5.' };
-  if (!isValidBorgScore(obj.burnBorg)) return { ok: false, error: 'burnBorg: ожидается 0..10 с шагом 0.5.' };
-  if (!isValidBorgScore(obj.moodBorg)) return { ok: false, error: 'moodBorg: ожидается 0..10 с шагом 0.5.' };
+  if (!isValidBorgScore(obj.energyBorg)) return { ok: false, error: 'energyBorg: ожидается 0..10 (шаг 0.05).' };
+  if (!isValidBorgScore(obj.dailyWillBorg)) return { ok: false, error: 'dailyWillBorg: ожидается 0..10 (шаг 0.05).' };
+  if (!isValidBorgScore(obj.burnBorg)) return { ok: false, error: 'burnBorg: ожидается 0..10 (шаг 0.05).' };
+  if (!isValidBorgScore(obj.moodBorg)) return { ok: false, error: 'moodBorg: ожидается 0..10 (шаг 0.05).' };
   return {
     ok: true,
     point: {
@@ -491,7 +505,7 @@ export function validateBatchSlotsPayload(
 
   const actionId = obj.actionId;
   if (typeof actionId !== 'number' || !Number.isInteger(actionId) || actionId < 0 || actionId >= NUM_ACTIONS) {
-    return { ok: false, error: 'Некорректный идентификатор действия actionId (0..8).' };
+    return { ok: false, error: 'Некорректный идентификатор действия actionId (0..9).' };
   }
 
   const source: 'live' | 'retroactive' = obj.source === 'live' ? 'live' : 'retroactive';
@@ -724,7 +738,7 @@ export function applyBatchSlotsToDay(
       } else if (prevAnchor) {
         // Automatically stretch transition from preceding slot (t=0) to end of block (t=1)
         const t = (pos + 1) / count;
-        const interp = (a: number, b: number) => roundHalfBorg(a + (b - a) * t);
+        const interp = (a: number, b: number) => roundBorgStep(a + (b - a) * t);
         slotBorg = {
           energyBorg: interp(prevAnchor.energyBorg!, targetEnd.energyBorg),
           dailyWillBorg: interp(prevAnchor.dailyWillBorg!, targetEnd.dailyWillBorg),
@@ -738,7 +752,7 @@ export function applyBatchSlotsToDay(
       }
     } else if (mode === 'interpolate' && startB && endB) {
       const t = count <= 1 ? 1 : pos / (count - 1);
-      const interp = (a: number, b: number) => roundHalfBorg(a + (b - a) * t);
+      const interp = (a: number, b: number) => roundBorgStep(a + (b - a) * t);
       slotBorg = {
         energyBorg: interp(startB.energyBorg, endB.energyBorg),
         dailyWillBorg: interp(startB.dailyWillBorg, endB.dailyWillBorg),
@@ -774,6 +788,7 @@ export function applyBatchSlotsToDay(
     wakeTimeHm: payload.wakeTimeHm !== undefined ? payload.wakeTimeHm : day.wakeTimeHm,
     sleepHoursOverride:
       payload.sleepHoursOverride !== undefined ? payload.sleepHoursOverride : (day.sleepHoursOverride ?? null),
+    ...(day.workDoneForToday !== undefined ? { workDoneForToday: Boolean(day.workDoneForToday) } : {}),
     dayNote: day.dayNote,
     notesLog: normalizeDayNotesLog(day),
     slots: nextSlots,
@@ -841,11 +856,19 @@ export function mergeRealDayRecords(a: RealDayRecord, b: RealDayRecord): RealDay
         ? secondary.sleepHoursOverride
         : (primary.sleepHoursOverride ?? secondary.sleepHoursOverride ?? null);
 
+  const primaryHasFewerSlots = primary.stats.loggedSlots < secondary.stats.loggedSlots;
+  const workDoneForToday = primaryHasFewerSlots
+    ? Boolean(primary.workDoneForToday) || Boolean(secondary.workDoneForToday)
+    : primary.workDoneForToday !== undefined
+      ? Boolean(primary.workDoneForToday)
+      : Boolean(secondary.workDoneForToday);
+
   return {
     dateKey: primary.dateKey,
     updatedAt: primary.updatedAt || secondary.updatedAt || new Date().toISOString(),
     wakeTimeHm,
     sleepHoursOverride,
+    workDoneForToday,
     notesLog: combinedLog,
     dayNote: formatDayNoteSummaryFromLog(combinedLog, primary.dayNote || secondary.dayNote),
     slots: mergedSlots,
@@ -873,6 +896,8 @@ export function sanitizeRealDayRecord(raw: unknown): RealDayRecord | null {
   const sleepHoursOverride = isValidSleepHoursOverride(obj.sleepHoursOverride)
     ? Number(obj.sleepHoursOverride.toFixed(2))
     : null;
+  const workDoneForToday =
+    typeof obj.workDoneForToday === 'boolean' ? obj.workDoneForToday : undefined;
   const rawSlots = Array.isArray(obj.slots) ? obj.slots : [];
 
   const sanitizedSlots: (RealDaySlot | null)[] = Array.from({ length: TICKS_PER_DAY }, (_, idx) => {
@@ -883,7 +908,7 @@ export function sanitizeRealDayRecord(raw: unknown): RealDayRecord | null {
     if (typeof act !== 'number' || !Number.isInteger(act) || act < 0 || act >= NUM_ACTIONS) {
       return null;
     }
-    const cleanBorg = (v: unknown): number | null => (isValidBorgScore(v) ? v : null);
+    const cleanBorg = (v: unknown): number | null => coerceSoftBorgScore(v);
     const noteText =
       typeof rec.note === 'string' && rec.note.trim() ? rec.note.trim().slice(0, 500) : undefined;
     return {
@@ -903,9 +928,17 @@ export function sanitizeRealDayRecord(raw: unknown): RealDayRecord | null {
     };
   });
 
+  const rawDayNote = typeof obj.dayNote === 'string' ? obj.dayNote.trim().slice(0, 2000) : '';
+  const incomingLog = Array.isArray(obj.notesLog) ? (obj.notesLog.slice(0, 200) as DayNoteEntry[]) : [];
+  const coveredNoteTexts = new Set(
+    incomingLog
+      .map((n) => (n && typeof n.text === 'string' ? n.text.trim() : ''))
+      .filter(Boolean)
+  );
   const rawNotesFromSlots: DayNoteEntry[] = [];
   for (const s of sanitizedSlots) {
-    if (s?.note) {
+    if (s?.note && !coveredNoteTexts.has(s.note)) {
+      coveredNoteTexts.add(s.note);
       rawNotesFromSlots.push({
         id: `note_slot_${s.slot}`,
         timeHm: s.timeHm,
@@ -917,8 +950,6 @@ export function sanitizeRealDayRecord(raw: unknown): RealDayRecord | null {
     }
   }
 
-  const rawDayNote = typeof obj.dayNote === 'string' ? obj.dayNote.trim().slice(0, 2000) : '';
-  const incomingLog = Array.isArray(obj.notesLog) ? (obj.notesLog.slice(0, 200) as DayNoteEntry[]) : [];
   const notesLog = normalizeDayNotesLog({
     dayNote: rawDayNote,
     notesLog: [...incomingLog, ...rawNotesFromSlots],
@@ -931,6 +962,7 @@ export function sanitizeRealDayRecord(raw: unknown): RealDayRecord | null {
     updatedAt,
     wakeTimeHm,
     sleepHoursOverride,
+    ...(workDoneForToday !== undefined ? { workDoneForToday } : {}),
     notesLog,
     dayNote: formatDayNoteSummaryFromLog(notesLog, rawDayNote.slice(0, 500)),
     slots: sanitizedSlots,
@@ -1028,29 +1060,103 @@ export function computeRollingHistoryFromRealDays(
 }
 
 /**
- * Extracts consecutive Borg-annotated 15-min slot trajectories from real days as ExperimentCheckin[]
- * so closed-loop Physics Calibration works seamlessly even when the user logs multi-hour blocks retroactively!
+ * Linearly interpolates Borg ratings across unrated waking gaps `[i1..i2]` (up to 6 hours / 24 slots)
+ * when the user logs e.g. Block 3 (62.5% / 6.25) at `i1` and later Block 2 (37.5% / 3.75) or Block 4 (87.5% / 8.75) at `i2`.
+ * Never interpolates across `ActionId.SLEEP` slots or across `wakeTimeHm` boundaries!
+ */
+export function interpolateRealDayBorgTrajectory(
+  day: Pick<RealDayRecord, 'slots' | 'wakeTimeHm'>
+): (BorgPointInput | null)[] {
+  const result: (BorgPointInput | null)[] = new Array<BorgPointInput | null>(TICKS_PER_DAY).fill(null);
+  const anchorIndices: number[] = [];
+  const wakeIdx = day.wakeTimeHm ? hmToSlotIndex(day.wakeTimeHm) : null;
+
+  for (let i = 0; i < TICKS_PER_DAY; i++) {
+    const s = day.slots[i];
+    if (
+      s &&
+      s.energyBorg !== null &&
+      s.dailyWillBorg !== null &&
+      s.burnBorg !== null &&
+      s.moodBorg !== null
+    ) {
+      result[i] = {
+        energyBorg: s.energyBorg,
+        dailyWillBorg: s.dailyWillBorg,
+        burnBorg: s.burnBorg,
+        moodBorg: s.moodBorg,
+      };
+      anchorIndices.push(i);
+    }
+  }
+
+  for (let a = 0; a < anchorIndices.length - 1; a++) {
+    const i1 = anchorIndices[a];
+    const i2 = anchorIndices[a + 1];
+    const span = i2 - i1;
+    if (span <= 1 || span > 24) continue;
+
+    // Never cross a wake-up boundary if i1 was before wakeIdx (excluding wakeIdx - 1 morning baseline)
+    if (wakeIdx !== null && i1 < wakeIdx - 1 && i2 >= wakeIdx) continue;
+
+    // Never interpolate across any SLEEP slot inside [i1..i2]
+    // (Allow i1 === wakeIdx - 1 ONLY when i1 was a morning baseline stamped on the last block of sleep)
+    let crossesSleep = false;
+    for (let k = i1; k <= i2; k++) {
+      const sk = day.slots[k];
+      if (!sk) continue;
+      if (sk.actionId === ActionId.SLEEP) {
+        const isLastSleepMorningAnchor =
+          k === i1 && (day.slots[k + 1]?.actionId !== ActionId.SLEEP);
+        if (!isLastSleepMorningAnchor) {
+          crossesSleep = true;
+          break;
+        }
+      }
+    }
+    if (crossesSleep) continue;
+
+    const p1 = result[i1]!;
+    const p2 = result[i2]!;
+    for (let k = i1 + 1; k < i2; k++) {
+      const t = (k - i1) / span;
+      result[k] = {
+        energyBorg: roundBorgStep(p1.energyBorg + (p2.energyBorg - p1.energyBorg) * t),
+        dailyWillBorg: roundBorgStep(p1.dailyWillBorg + (p2.dailyWillBorg - p1.dailyWillBorg) * t),
+        burnBorg: roundBorgStep(p1.burnBorg + (p2.burnBorg - p1.burnBorg) * t),
+        moodBorg: roundBorgStep(p1.moodBorg + (p2.moodBorg - p1.moodBorg) * t),
+      };
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Extracts consecutive Borg-annotated (and smartly cross-time interpolated) 15-min slot trajectories from real days
+ * as ExperimentCheckin[] so closed-loop Physics Calibration learns smoothly from 4-block Borg markings!
  */
 export function extractCalibrationCheckinsFromRealDays(days: RealDayRecord[]): ExperimentCheckin[] {
   const out: ExperimentCheckin[] = [];
   const sortedDays = [...days].sort((a, b) => a.dateKey.localeCompare(b.dateKey));
 
   for (const day of sortedDays) {
+    const interpolatedBorg = interpolateRealDayBorgTrajectory(day);
     let runIndex = 0;
     let prevSlotNum = -10;
     for (let i = 0; i < TICKS_PER_DAY; i++) {
       const s = day.slots[i];
-      if (
-        !s ||
-        s.dailyWillBorg === null ||
-        s.energyBorg === null ||
-        s.burnBorg === null ||
-        s.moodBorg === null
-      ) {
+      const b = interpolatedBorg[i];
+      if (!s || !b) {
         continue;
       }
-      // Only keep retroactive slots here (live slots already exist in checkins.jsonl)
-      if (s.source === 'live') {
+      const hadExplicitBorg =
+        s.dailyWillBorg !== null &&
+        s.energyBorg !== null &&
+        s.burnBorg !== null &&
+        s.moodBorg !== null;
+      // Live slots with explicit Borg already exist in checkins.jsonl; keep retroactive slots AND interpolated gap slots!
+      if (s.source === 'live' && hadExplicitBorg) {
         continue;
       }
       // Skip artificial flat-stamp duplicates on effortful work/practice blocks so uniform stamps never fake 0.0 drain
@@ -1063,14 +1169,15 @@ export function extractCalibrationCheckinsFromRealDays(days: RealDayRecord[]): E
         s.actionId === ActionId.WORK_SHALLOW;
       if (
         isEffortful &&
+        hadExplicitBorg &&
         prevKept &&
         prevDaySlot &&
         i - prevSlotNum === 1 &&
         prevDaySlot.loggedAt === s.loggedAt &&
         prevDaySlot.actionId === s.actionId &&
-        prevDaySlot.dailyWillBorg === s.dailyWillBorg &&
-        prevDaySlot.energyBorg === s.energyBorg &&
-        prevDaySlot.burnBorg === s.burnBorg
+        prevDaySlot.dailyWillBorg === b.dailyWillBorg &&
+        prevDaySlot.energyBorg === b.energyBorg &&
+        prevDaySlot.burnBorg === b.burnBorg
       ) {
         continue;
       }
@@ -1080,7 +1187,9 @@ export function extractCalibrationCheckinsFromRealDays(days: RealDayRecord[]): E
       prevSlotNum = i;
       const sessionId = `realday_${day.dateKey.replace(/-/g, '')}_r${runIndex}`;
       const tsIso = `${day.dateKey}T${s.timeHm}:00.000Z`;
-      const cravingBorg = roundHalfBorg(Math.min(10, s.burnBorg * 0.85 + (s.actionId === ActionId.CHEAP_DOPAMINE ? 2.0 : 1.0)));
+      const cravingBorg = roundBorgStep(
+        Math.min(10, b.burnBorg * 0.85 + (s.actionId === ActionId.CHEAP_DOPAMINE ? 2.0 : 1.0))
+      );
 
       out.push({
         id: `rd_${day.dateKey}_${i}`,
@@ -1091,14 +1200,14 @@ export function extractCalibrationCheckinsFromRealDays(days: RealDayRecord[]): E
         actualActionId: s.actionId,
         aiRecommendedActionId: null,
         followedAi: null,
-        energyBorg: s.energyBorg,
-        dailyWillBorg: s.dailyWillBorg,
+        energyBorg: b.energyBorg,
+        dailyWillBorg: b.dailyWillBorg,
         macroWillKnown: false,
         macroWillBorg: null,
-        moodBorg: s.moodBorg,
-        resistanceBorg: s.burnBorg,
+        moodBorg: b.moodBorg,
+        resistanceBorg: b.burnBorg,
         cravingBorg,
-        burnIntensityBorg: s.burnBorg,
+        burnIntensityBorg: b.burnBorg,
         workDoneTodayHours: day.stats.workHours,
         practiceDoneTodayHours: day.stats.practiceHours,
         note: s.note ?? day.dayNote,
@@ -1106,6 +1215,135 @@ export function extractCalibrationCheckinsFromRealDays(days: RealDayRecord[]): E
     }
   }
   return out;
+}
+
+/**
+ * Extracts supervised / advantage-weighted personal replay samples from logged RealDayRecords
+ * (using smart cross-time Borg interpolation across unrated gaps) so browser PPO training learns directly
+ * from the user's real state transitions without being corrupted by `workDoneForToday` inference overrides!
+ */
+export function extractPersonalReplaySamplesFromRealDays(
+  days: RealDayRecord[],
+  config: PhysicsConfig,
+  dna: CalibratedDNA
+): PersonalReplaySample[] {
+  const samples: PersonalReplaySample[] = [];
+  const sortedDays = [...days]
+    .filter((d) => d.stats.loggedSlots >= 2)
+    .sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+  if (sortedDays.length === 0) return samples;
+
+  const personalConfig: PhysicsConfig = {
+    ...config,
+    morningCapMode: config.morningCapMode === 'sim_coma' ? 'auto_db' : config.morningCapMode ?? 'auto_db',
+  };
+
+  let runningPracticeHours = 34.82;
+
+  for (const day of sortedDays) {
+    const interpolatedBorg = interpolateRealDayBorgTrajectory(day);
+    const firstBorg = interpolatedBorg.find((b, idx) => b !== null && day.slots[idx]?.actionId !== ActionId.SLEEP) ??
+      interpolatedBorg.find((b) => b !== null);
+
+    const st = createInitialState(personalConfig, {
+      initialPracticeHours: runningPracticeHours,
+      initialHabit: computeHabitFromPracticeHours(runningPracticeHours, personalConfig),
+      initialDopamineHabit: dna.initialDopamineHabit,
+      initialMacroWill: 52,
+      initialHoursAwake: 0,
+      initialSleepDebtHours: 0,
+      initialRollingSleepHours: getEffectiveDaySleepHours(day) > 0 ? getEffectiveDaySleepHours(day) : dna.avgSleepHours,
+      initialRollingCleanDayRatio: day.stats.cleanDay ? 0.8 : 0.4,
+      startHour: 0,
+    });
+
+    const fullTankCap = computeRestedDailyWillCap(st.habit, personalConfig, st.dopamineHabit);
+    st.dailyWillCap = fullTankCap;
+    if (firstBorg) {
+      st.dailyWill = (firstBorg.dailyWillBorg / 10) * fullTankCap;
+    }
+    st.cnsComa = false;
+
+    const rng = createRng(2026);
+    let cur = st;
+    const wakeSlot = day.wakeTimeHm ? hmToSlotIndex(day.wakeTimeHm) : null;
+
+    for (let i = 0; i < TICKS_PER_DAY; i++) {
+      const entry = day.slots[i] ?? null;
+      const curBorg = interpolatedBorg[i];
+      cur.tickInDay = i;
+      if (wakeSlot !== null && i === wakeSlot) {
+        cur.hoursAwake = 0;
+        cur.ticksSinceWake = 0;
+      }
+
+      if (!entry) {
+        if (wakeSlot === null || i >= wakeSlot) {
+          cur.hoursAwake = Math.min(24, cur.hoursAwake + 0.25);
+          cur.ticksSinceWake = (cur.ticksSinceWake ?? 0) + 1;
+        }
+        continue;
+      }
+
+      // Record personal transition sample on waking actions (and healthy sleep starts)
+      if (entry.actionId !== ActionId.SLEEP) {
+        const obs = encodeObservation(cur, personalConfig, dna);
+        const mask = getActionMask(cur, personalConfig, dna).slice();
+        mask[entry.actionId] = true; // Ensure logged action is valid under mask
+
+        const nextBorg = i + 1 < TICKS_PER_DAY ? interpolatedBorg[i + 1] : null;
+        const willDelta =
+          curBorg && nextBorg ? nextBorg.dailyWillBorg - curBorg.dailyWillBorg : 0;
+        const burnNext = nextBorg?.burnBorg ?? curBorg?.burnBorg ?? 4;
+
+        let advantageWeight = 0.4;
+        if (entry.actionId === ActionId.CHEAP_DOPAMINE) {
+          // Negative advantage teaches actor not to imitate YouTube/binge slips
+          advantageWeight = -0.95 - Math.max(0, (burnNext - 4) * 0.12);
+        } else if (
+          entry.actionId === ActionId.PRACTICE_DEEP ||
+          entry.actionId === ActionId.PULSE_WORK ||
+          entry.actionId === ActionId.DHYANA
+        ) {
+          // Note: Dhyana intentionally ignores mood drops so samskara catharsis is rewarded, never penalized!
+          const sustainableBonus = burnNext <= 7.0 ? 0.45 : -0.15;
+          advantageWeight = 1.05 + sustainableBonus + Math.max(-0.25, Math.min(0.3, willDelta * 0.12));
+        } else if (entry.actionId === ActionId.WORK_DEEP || entry.actionId === ActionId.WORK_SHALLOW) {
+          const sustainableBonus = burnNext <= 7.2 ? 0.35 : -0.15;
+          advantageWeight = 0.85 + sustainableBonus;
+        } else if (
+          entry.actionId === ActionId.CLEAN_REST ||
+          entry.actionId === ActionId.CHORES ||
+          entry.actionId === ActionId.PULSE_CHORES
+        ) {
+          const recoveryBonus = willDelta >= -0.2 ? 0.3 : 0.05;
+          advantageWeight = 0.65 + recoveryBonus;
+        }
+
+        samples.push({
+          obs,
+          mask,
+          action: entry.actionId,
+          advantageWeight: Math.max(-2.0, Math.min(2.0, advantageWeight)),
+        });
+      }
+
+      const stepped = stepEnvironment(cur, entry.actionId, personalConfig, dna, rng);
+      cur = stepped.state;
+      if (curBorg) {
+        cur.energy = borgToPct(curBorg.energyBorg);
+        cur.dailyWill = (curBorg.dailyWillBorg / 10) * fullTankCap;
+        cur.dailyWillCap = Math.max(cur.dailyWillCap, cur.dailyWill);
+        cur.resistance = borgToPct(curBorg.burnBorg);
+        cur.mood = borgToPct(curBorg.moodBorg);
+      }
+      cur.lastAction = entry.actionId;
+    }
+
+    runningPracticeHours += day.stats.practiceHours;
+  }
+
+  return samples;
 }
 
 /**
@@ -1132,7 +1370,8 @@ export function findMissedSlotIndices(
 /**
  * Reconstructs a complete SimState snapshot at a specific 15-min slot (`0..95`) of a RealDayRecord
  * so ColonyView's "Мой реальный день" mode supports full day rollback and smooth 96-slot slider scrubbing!
- * Uses unclipped subjective morning willpower (100% scale, or autoMorningCapRatio from DB — zero hardcoded 30% cut).
+ * Uses unclipped subjective morning willpower (100% scale, or autoMorningCapRatio from DB — zero hardcoded 30% cut)
+ * and smooth cross-time Borg interpolation across unrated waking gaps.
  */
 export function reconstructRealDayStateAtSlot(
   day: RealDayRecord,
@@ -1152,6 +1391,7 @@ export function reconstructRealDayStateAtSlot(
     morningCapMode: config.morningCapMode === 'sim_coma' ? 'auto_db' : config.morningCapMode ?? 'auto_db',
   };
 
+  const interpolatedBorg = interpolateRealDayBorgTrajectory(day);
   // Find earliest Borg-annotated waking slot (or Borg-rated final sleep slot at wake-up) to initialize subjective morning tank
   const firstBorgSlot =
     day.slots.find((s) => s !== null && s.actionId !== ActionId.SLEEP && s.dailyWillBorg !== null) ??
@@ -1195,6 +1435,7 @@ export function reconstructRealDayStateAtSlot(
 
   for (let i = 0; i <= clampedSlot; i++) {
     const entry = day.slots[i] ?? null;
+    const interpB = interpolatedBorg[i];
     cur.tickInDay = i;
     if (wakeSlot !== null && i === wakeSlot) {
       cur.hoursAwake = 0;
@@ -1210,17 +1451,21 @@ export function reconstructRealDayStateAtSlot(
       loggedCountUpTo++;
       const stepped = stepEnvironment(cur, entry.actionId, personalConfig, dna, rng);
       cur = stepped.state;
-      // Anchor directly to user's subjective 0..10 Borg ratings whenever recorded on this slot!
-      if (entry.energyBorg !== null) cur.energy = borgToPct(entry.energyBorg);
-      if (entry.dailyWillBorg !== null) {
-        cur.dailyWill = (entry.dailyWillBorg / 10) * fullTankCap;
+      // Anchor to explicit or cross-time interpolated 0..10 Borg ratings!
+      const eBorg = entry.energyBorg ?? interpB?.energyBorg ?? null;
+      const wBorg = entry.dailyWillBorg ?? interpB?.dailyWillBorg ?? null;
+      const bBorg = entry.burnBorg ?? interpB?.burnBorg ?? null;
+      const mBorg = entry.moodBorg ?? interpB?.moodBorg ?? null;
+      if (eBorg !== null) cur.energy = borgToPct(eBorg);
+      if (wBorg !== null) {
+        cur.dailyWill = (wBorg / 10) * fullTankCap;
         cur.dailyWillCap = Math.max(cur.dailyWillCap, cur.dailyWill);
       }
-      if (entry.burnBorg !== null) {
-        cur.resistance = borgToPct(entry.burnBorg);
+      if (bBorg !== null) {
+        cur.resistance = borgToPct(bBorg);
       }
-      if (entry.moodBorg !== null) {
-        cur.mood = borgToPct(entry.moodBorg);
+      if (mBorg !== null) {
+        cur.mood = borgToPct(mBorg);
       }
       cur.lastAction = entry.actionId;
     } else {
@@ -1232,7 +1477,15 @@ export function reconstructRealDayStateAtSlot(
         cur.hoursAwake = Math.min(24, cur.hoursAwake + 0.25);
         cur.ticksSinceWake = (cur.ticksSinceWake ?? 0) + 1;
         cur.satiety = Math.max(15, cur.satiety - 2.2);
-        cur.energy = Math.max(15, cur.energy - 0.9);
+        if (interpB) {
+          cur.energy = borgToPct(interpB.energyBorg);
+          cur.dailyWill = (interpB.dailyWillBorg / 10) * fullTankCap;
+          cur.dailyWillCap = Math.max(cur.dailyWillCap, cur.dailyWill);
+          cur.resistance = borgToPct(interpB.burnBorg);
+          cur.mood = borgToPct(interpB.moodBorg);
+        } else {
+          cur.energy = Math.max(15, cur.energy - 0.9);
+        }
         if (i === clampedSlot) {
           cur.lastAction = ActionId.CLEAN_REST;
         }
@@ -1256,6 +1509,7 @@ export function reconstructRealDayStateAtSlot(
     tickInDay: clampedSlot,
     workTodayHours: upToStats.workHours,
     practiceTodayHours: upToStats.practiceHours,
+    dhyanaTodayHours: upToStats.dhyanaHours,
     choresTodayHours: upToStats.mealChoresHours,
     sleepTodayHours: displaySleepHours,
     sleepLastNightHours: effectiveSleepLastNight,

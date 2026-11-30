@@ -41,6 +41,7 @@ export function actionToLogCategory(action: ActionId): LogCategory {
     case ActionId.PULSE_WORK:
       return 'WORK_SHALLOW';
     case ActionId.PRACTICE_DEEP:
+    case ActionId.DHYANA:
       return 'PRACTICE';
     case ActionId.CHORES:
     case ActionId.PULSE_CHORES:
@@ -320,6 +321,8 @@ export function createInitialState(
     pulseFreshness: 1.0,
     workTodayHours: 0,
     practiceTodayHours: 0,
+    dhyanaTodayHours: 0,
+    dhyanaBreakthroughTicks: 0,
     choresTodayHours: 0,
     dopamineTodayHours: 0,
     sleepTodayHours: preFilledSleepHours,
@@ -389,7 +392,15 @@ export function getActionMask(
   const maxAwakeHard = 17.0;
 
   const inSleepBlock = state.lastAction === ActionId.SLEEP && state.sleepCurrentBlockHours > 0;
-  const inMealBlock = state.lastAction === ActionId.CHORES || state.lastAction === ActionId.PULSE_CHORES;
+  const inMealBlock =
+    (state.lastAction === ActionId.CHORES || state.lastAction === ActionId.PULSE_CHORES) &&
+    state.consecutiveSameAction >= 1 &&
+    state.consecutiveSameAction < 2;
+  const inDhyanaMinBlock =
+    state.lastAction === ActionId.DHYANA &&
+    state.consecutiveSameAction >= 1 &&
+    state.consecutiveSameAction < 2 &&
+    (state.dhyanaTodayHours ?? 0) < 0.5 - 0.001;
 
   // 1. Monolithic sleep inertia: once asleep, complete core biological sleep (~9.0h + debt recovery) before waking
   if (inSleepBlock && state.sleepCurrentBlockHours < minSleepCore) {
@@ -399,10 +410,17 @@ export function getActionMask(
   }
 
   // 2. Meal completion inertia: once seated to eat (started at <=50%), finish a realistic 30m meal up to ~95-100%
-  if (inMealBlock && state.consecutiveSameAction < 2 && state.satiety < 88) {
+  if (inMealBlock && state.satiety < 88) {
     mask.fill(false);
     mask[ActionId.CHORES] = true;
     if (config.enablePulseActions) mask[ActionId.PULSE_CHORES] = true;
+    return mask;
+  }
+
+  // 2b. Dhyana 30-minute minimum inertia: once started before sleep, finish at least 30 minutes (2 slots)
+  if (inDhyanaMinBlock && state.satiety > 18 && state.energy > 6) {
+    mask.fill(false);
+    mask[ActionId.DHYANA] = true;
     return mask;
   }
 
@@ -448,7 +466,10 @@ export function getActionMask(
   }
 
   // Cap any single eating/cooking session at 30m (2 ticks) so meals stay discrete & spaced ~4.2h apart
-  if (inMealBlock && state.consecutiveSameAction >= 2) {
+  if (
+    (state.lastAction === ActionId.CHORES || state.lastAction === ActionId.PULSE_CHORES) &&
+    state.consecutiveSameAction >= 2
+  ) {
     mask[ActionId.CHORES] = false;
     mask[ActionId.PULSE_CHORES] = false;
   }
@@ -464,6 +485,20 @@ export function getActionMask(
   // 30% surface rest relief cannot fund solo deep practice until monolithic sleep recharges the prefrontal tank
   if (state.cnsComa && state.overdraftToday >= 3.5 && state.dailyWill <= state.dailyWillCap * 0.32) {
     mask[ActionId.PRACTICE_DEEP] = false;
+  }
+
+  // Dhyana gate: strictly 30m min – 1.0h max per day, and ONLY when sleepy / pre-sleep (never during daytime wakefulness!)
+  const dhyanaHours = state.dhyanaTodayHours ?? 0;
+  const isSleepyForDhyana =
+    !inSleepBlock &&
+    (state.energy <= 40 || state.hoursAwake >= Math.max(10.5, minAwakeForSleep - 1.5));
+  const continuingDhyanaUpToHour =
+    state.lastAction === ActionId.DHYANA &&
+    state.consecutiveSameAction >= 1 &&
+    dhyanaHours > 0 &&
+    dhyanaHours < 1.0 - 0.001;
+  if (dhyanaHours >= 1.0 - 0.001 || (!isSleepyForDhyana && !continuingDhyanaUpToHour)) {
+    mask[ActionId.DHYANA] = false;
   }
 
   // Safety guard: ensure at least one action is unmasked
@@ -662,10 +697,10 @@ export function stepEnvironment(
   }
 
   // Occasional stochastic emotional dips (deep sadness / sudden anger spikes) when stressed or tired
-  if (effectiveAction !== ActionId.SLEEP && !inBreak) {
+  if (effectiveAction !== ActionId.SLEEP && effectiveAction !== ActionId.DHYANA && !inBreak) {
     const dipChance = 0.004 + (s.burnout / 100) * 0.008 + (s.obligationDebt / 100) * 0.006;
     if (rng() < dipChance) {
-      s.mood = clamp(s.mood - (12 + rng() * 14), 5, moodCeiling);
+      s.mood = clamp(s.mood - (12 + rng() * 14), 0, moodCeiling);
     }
   }
 
@@ -681,9 +716,12 @@ export function stepEnvironment(
     s.consecutiveSameAction = 1;
   }
 
-  // Decay pulse warm-up window unless refreshed below
+  // Decay pulse warm-up & Dhyana breakthrough windows when off those actions
   if (s.pulseWarmupTicks > 0 && effectiveAction !== ActionId.PULSE_WORK) {
     s.pulseWarmupTicks--;
+  }
+  if ((s.dhyanaBreakthroughTicks ?? 0) > 0 && effectiveAction !== ActionId.DHYANA) {
+    s.dhyanaBreakthroughTicks = Math.max(0, (s.dhyanaBreakthroughTicks ?? 0) - 1);
   }
 
   // Recover pulse freshness when NOT using pulse actions
@@ -705,7 +743,7 @@ export function stepEnvironment(
     s.digestionEnergyBuffer = Math.max(0, s.digestionEnergyBuffer - released);
     s.energy = clamp(s.energy + released, 0, 100);
     if (s.mood < baselineMood) {
-      s.mood = clamp(s.mood + 0.35, 5, moodCeiling);
+      s.mood = clamp(s.mood + 0.35, 0, moodCeiling);
     }
   }
 
@@ -724,7 +762,7 @@ export function stepEnvironment(
     effectiveAction !== ActionId.PULSE_CHORES
   ) {
     s.resistance = clamp(s.resistance + 1.5, 0, 100);
-    s.mood = clamp(s.mood - 0.5, 5, moodCeiling);
+    s.mood = clamp(s.mood - 0.5, 0, moodCeiling);
     reward -= 0.45;
   }
 
@@ -802,9 +840,9 @@ export function stepEnvironment(
 
       // Forcing practice while angry/overdrafted worsens mood; deep mastery practice slowly lifts mood toward mastery ceiling
       if (overdraft > 0 || s.mood < 25) {
-        s.mood = clamp(s.mood - (overdraft * 0.45 + 0.8), 5, moodCeiling);
+        s.mood = clamp(s.mood - (overdraft * 0.45 + 0.8), 0, moodCeiling);
       } else if (s.habit > 0.45 && s.dopamineHabit < 0.25) {
-        s.mood = clamp(s.mood + 0.45 * s.habit, 5, moodCeiling);
+        s.mood = clamp(s.mood + 0.45 * s.habit, 0, moodCeiling);
       }
 
       practiceGained = 0.25 * focusEff;
@@ -893,7 +931,7 @@ export function stepEnvironment(
       s.energy = clamp(s.energy - 0.45, 0, 100);
       s.resistance = clamp(s.resistance - 2.8, 0, 100);
       s.craving = clamp(s.craving - 1.5, 0, 100);
-      s.mood = clamp(s.mood + 1.0, 5, moodCeiling);
+      s.mood = clamp(s.mood + (s.mood < 20 ? 1.8 : 1.0), 0, moodCeiling);
       s.choresDebt = clamp(s.choresDebt - 6, 0, 100);
 
       // Calm full meal fills satiety (+38%/15m -> 30m meal hits 100%) and queues delayed digestion energy
@@ -918,7 +956,7 @@ export function stepEnvironment(
     }
 
     case ActionId.CLEAN_REST: {
-      // Walk, tea, quiet music, massage — clears resistance/craving, calms mood, and heals CNS;
+      // Walk, tea, quiet music, massage — clears resistance/craving, settles post-catharsis mood, and heals CNS;
       // does NOT endlessly refill the daily willpower tank (only tiny relief up to 30% of cap)
       s.energy = clamp(s.energy - 1.15, 0, 100);
       const debtBlock = s.obligationDebt > 50 ? 0.45 : 1.0;
@@ -930,7 +968,8 @@ export function stepEnvironment(
       s.craving = clamp(s.craving - 6.4, 0, 100);
       s.burnout = clamp(s.burnout - 1.1, 0, 100);
       s.macroWill = clamp(s.macroWill + 0.35 * debtBlock, 0, 100);
-      s.mood = clamp(s.mood + (s.mood < baselineMood ? 1.5 : 0.45) * debtBlock, 5, moodCeiling);
+      const moodRecovery = s.mood < 20 ? 3.2 : s.mood < baselineMood ? 1.7 : 0.45;
+      s.mood = clamp(s.mood + moodRecovery * debtBlock, 0, moodCeiling);
       if (s.cnsComa && s.macroWill >= config.comaExitThreshold) {
         s.cnsComa = false;
       }
@@ -943,7 +982,7 @@ export function stepEnvironment(
       s.energy = clamp(s.energy - 1.25, 0, 100);
       s.dopamineTodayHours += 0.25;
       s.resistance = clamp(s.resistance - 4.0, 0, 100);
-      s.mood = clamp(s.mood - 1.2, 5, moodCeiling);
+      s.mood = clamp(s.mood - 1.2, 0, moodCeiling);
       if (isSwitch) {
         s.craving = clamp(s.craving + config.firstChipCravingSpike * 0.75, 0, 100);
       } else {
@@ -957,6 +996,26 @@ export function stepEnvironment(
         s.totalBreaks++;
       }
       reward -= 0.45;
+      break;
+    }
+
+    case ActionId.DHYANA: {
+      // Pre-sleep Dhyana (30m min – 1.0h max, strictly neutral: preserves exact starting mood, energy & willpower tank with zero negative side effects)
+      s.dhyanaBreakthroughTicks = 0;
+      const prevDhyana = s.dhyanaTodayHours ?? 0;
+      const nextDhyana = prevDhyana + 0.25;
+      s.dhyanaTodayHours = nextDhyana;
+
+      practiceGained = 0.25 * 0.35;
+      s.practiceTodayHours += practiceGained;
+      s.totalPracticeHours += practiceGained;
+
+      const minDhyana = clamp(config.dailyDhyanaTargetHours ?? 0.5, 0.5, 1.0);
+      if (prevDhyana < minDhyana - 0.001) {
+        reward += 0.25 * 5.2 + practiceGained * 4.0;
+      } else if (prevDhyana < 1.0 - 0.001) {
+        reward += 0.25 * 2.4 + practiceGained * 3.5;
+      }
       break;
     }
   }
@@ -1166,6 +1225,18 @@ export function stepEnvironment(
       reward -= (s.dopamineTodayHours - 0.75) * 0.8;
     }
 
+    // 4c. Daily Dhyana minimum hygiene (30–60m/day cleanses samskaras and accelerates long-term baseline calm)
+    const effectiveDhyanaMin = clamp(config.dailyDhyanaTargetHours ?? 0.5, 0, 1.5) * dayOneScale;
+    const dhyanaDone = s.dhyanaTodayHours ?? 0;
+    if (effectiveDhyanaMin >= 0.15) {
+      if (dhyanaDone >= effectiveDhyanaMin - 0.01) {
+        reward += 1.4 * dayOneScale;
+        s.dopamineHabit = clamp(s.dopamineHabit - 0.004 * dayOneScale, 0, 1);
+      } else if (!s.cnsComa && dayOneScale >= 0.6) {
+        reward -= (effectiveDhyanaMin - dhyanaDone) * 2.2;
+      }
+    }
+
     // 5. Coma threshold check at calendar rollover (actual Macro_Will sleep healing & overdraft reset happen upon waking from monolithic sleep!)
     if (s.macroWill < config.comaEnterThreshold) {
       s.cnsComa = true;
@@ -1188,7 +1259,7 @@ export function stepEnvironment(
     s.dailyWill = Math.min(s.dailyWill, s.dailyWillCap);
     if (s.sleepLastNightHours < 7.0) {
       const nextMoodCap = computeMoodCeiling(s.habit, s.dopamineHabit, s.totalPracticeHours, config.goalHours);
-      s.mood = clamp(s.mood - (7.0 - s.sleepLastNightHours) * 4.0, 8, nextMoodCap);
+      s.mood = clamp(s.mood - (7.0 - s.sleepLastNightHours) * 4.0, 0, nextMoodCap);
     }
 
     // Update rolling multi-day history (7-day EMA of practice & clean zero-binge/low-overdraft days)
@@ -1199,6 +1270,8 @@ export function stepEnvironment(
     // Reset daily calendar accumulators (satiety, digestionEnergyBuffer, hoursAwake, overdraftToday & rolling history carry over across midnight until sleep!)
     s.workTodayHours = 0;
     s.practiceTodayHours = 0;
+    s.dhyanaTodayHours = 0;
+    s.dhyanaBreakthroughTicks = 0;
     s.choresTodayHours = 0;
     s.dopamineTodayHours = 0;
     s.sleepTodayHours = 0;

@@ -407,6 +407,61 @@ export interface PolicyEvalResult {
   mask: boolean[];
 }
 
+export interface PersonalReplaySample {
+  obs: Float32Array;
+  mask: boolean[];
+  action: ActionId;
+  /** Signed weight: positive reinforces effective real-day transitions, negative discourages relapses */
+  advantageWeight: number;
+  targetValue?: number;
+}
+
+/**
+ * Seamlessly upgrades legacy 9-action checkpoints (before ActionId.DHYANA = 9 was added)
+ * to 10-action checkpoints by initializing row 9 of actor.wOut/bOut as a calm-meditative
+ * blend of PRACTICE_DEEP (55%) and CLEAN_REST (45%).
+ */
+export function upgradeSerializedModelToCurrentActions(
+  raw: Partial<SerializedModel>
+): Partial<SerializedModel> {
+  if (!raw || typeof raw !== 'object' || !raw.actor) return raw;
+  const H = raw.hiddenDim ?? raw.actor.hiddenDim;
+  if (
+    raw.numActions === 9 &&
+    NUM_ACTIONS === 10 &&
+    H &&
+    Array.isArray(raw.actor.wOut) &&
+    raw.actor.wOut.length === 9 * H &&
+    Array.isArray(raw.actor.bOut) &&
+    raw.actor.bOut.length === 9
+  ) {
+    const wOut9 = raw.actor.wOut;
+    const bOut9 = raw.actor.bOut;
+    const dhyanaRow: number[] = new Array(H);
+    const pracOffset = ActionId.PRACTICE_DEEP * H;
+    const restOffset = ActionId.CLEAN_REST * H;
+    for (let j = 0; j < H; j++) {
+      const blended = 0.55 * wOut9[pracOffset + j] + 0.45 * wOut9[restOffset + j];
+      dhyanaRow[j] = Math.round(blended * 10000) / 10000;
+    }
+    const dhyanaBias =
+      Math.round((0.55 * bOut9[ActionId.PRACTICE_DEEP] + 0.45 * bOut9[ActionId.CLEAN_REST] + 0.08) * 10000) /
+      10000;
+
+    return {
+      ...raw,
+      numActions: NUM_ACTIONS,
+      actor: {
+        ...raw.actor,
+        outputDim: NUM_ACTIONS,
+        wOut: [...wOut9, ...dhyanaRow],
+        bOut: [...bOut9, dhyanaBias],
+      },
+    };
+  }
+  return raw;
+}
+
 export class MaskablePPOAgent {
   actor: MLP;
   critic: MLP;
@@ -433,10 +488,17 @@ export class MaskablePPOAgent {
     config: PhysicsConfig,
     dna: CalibratedDNA,
     rng: RngFn,
-    deterministic = false
+    deterministic = false,
+    extraActionMask?: boolean[]
   ): PolicyEvalResult {
     const obs = encodeObservation(state, config, dna);
-    const mask = getActionMask(state, config, dna);
+    const baseMask = getActionMask(state, config, dna);
+    const mask = extraActionMask
+      ? baseMask.map((allowed, idx) => Boolean(allowed && (extraActionMask[idx] ?? true)))
+      : baseMask;
+    if (!mask.some(Boolean)) {
+      mask[ActionId.CLEAN_REST] = true;
+    }
     const { out: logits } = this.actor.forward(obs);
     const { out: valOut } = this.critic.forward(obs);
     const probsArr = maskedSoftmax(logits, mask);
@@ -474,6 +536,85 @@ export class MaskablePPOAgent {
       logProb: Math.log(pChosen),
       mask,
     };
+  }
+
+  /**
+   * Fine-tunes actor & critic on interpolated personal real-day samples (advantage-weighted
+   * masked policy gradient + value regression) without corrupting unmasked dynamics.
+   */
+  trainOnPersonalReplay(
+    samples: PersonalReplaySample[],
+    rng: RngFn,
+    learningRate = 0.00075,
+    epochs = 2
+  ): number {
+    if (!samples.length) return 0;
+    const valid = samples.filter(
+      (s) =>
+        s.obs.length === OBS_DIM &&
+        s.mask.length === NUM_ACTIONS &&
+        s.action >= 0 &&
+        s.action < NUM_ACTIONS &&
+        Math.abs(s.advantageWeight) > 1e-4
+    );
+    if (!valid.length) return 0;
+
+    const indices = new Int32Array(valid.length);
+    for (let i = 0; i < valid.length; i++) indices[i] = i;
+    const probsScratch = new Float32Array(NUM_ACTIONS);
+    const dLogits = new Float32Array(NUM_ACTIONS);
+    const dVal = new Float32Array(1);
+    const miniBatch = Math.min(32, valid.length);
+    let updatesRun = 0;
+
+    for (let ep = 0; ep < epochs; ep++) {
+      for (let i = valid.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        const tmp = indices[i];
+        indices[i] = indices[j];
+        indices[j] = tmp;
+      }
+      for (let start = 0; start < valid.length; start += miniBatch) {
+        const end = Math.min(valid.length, start + miniBatch);
+        const batchLen = end - start;
+        this.actor.zeroGrad();
+        let criticCount = 0;
+        this.critic.zeroGrad();
+
+        for (let b = start; b < end; b++) {
+          const item = valid[indices[b]];
+          const effMask = [...item.mask];
+          effMask[item.action] = true;
+          const { h1: ah1, h2: ah2, out: logits } = this.actor.forward(item.obs);
+          const probs = maskedSoftmax(logits, effMask, probsScratch);
+          const adv = clamp(item.advantageWeight, -2.5, 2.5);
+
+          for (let k = 0; k < NUM_ACTIONS; k++) {
+            if (!effMask[k]) {
+              dLogits[k] = 0;
+              continue;
+            }
+            const indicator = k === item.action ? 1 : 0;
+            dLogits[k] = -adv * (indicator - probs[k]);
+          }
+          this.actor.backward(item.obs, ah1, ah2, dLogits);
+
+          if (typeof item.targetValue === 'number' && Number.isFinite(item.targetValue)) {
+            const { h1: ch1, h2: ch2, out: vOut } = this.critic.forward(item.obs);
+            dVal[0] = (vOut[0] - item.targetValue) * 0.35;
+            this.critic.backward(item.obs, ch1, ch2, dVal);
+            criticCount++;
+          }
+        }
+
+        this.actor.stepAdam(learningRate, batchLen, 0.35);
+        if (criticCount > 0) {
+          this.critic.stepAdam(learningRate, criticCount, 0.35);
+        }
+        updatesRun++;
+      }
+    }
+    return updatesRun;
   }
 
   /**
@@ -774,12 +915,13 @@ export class MaskablePPOAgent {
   }
 
   static fromSerializedModel(model: SerializedModel): MaskablePPOAgent {
-    const agent = new MaskablePPOAgent(model.hiddenDim, 1);
-    agent.actor = MLP.fromJSON(model.actor);
-    agent.critic = MLP.fromJSON(model.critic);
-    agent.epoch = model.epoch;
-    agent.totalStepsTrained = model.totalStepsTrained;
-    agent.lastMetrics = { ...model.metrics };
+    const upgraded = upgradeSerializedModelToCurrentActions(model) as SerializedModel;
+    const agent = new MaskablePPOAgent(upgraded.hiddenDim, 1);
+    agent.actor = MLP.fromJSON(upgraded.actor);
+    agent.critic = MLP.fromJSON(upgraded.critic);
+    agent.epoch = upgraded.epoch;
+    agent.totalStepsTrained = upgraded.totalStepsTrained;
+    agent.lastMetrics = { ...upgraded.metrics };
     return agent;
   }
 }
@@ -788,7 +930,7 @@ export function validateSerializedModel(raw: unknown): { ok: true; model: Serial
   if (!raw || typeof raw !== 'object') {
     return { ok: false, error: 'Файл не является корректным JSON-объектом модели.' };
   }
-  const m = raw as Partial<SerializedModel>;
+  const m = upgradeSerializedModelToCurrentActions(raw as Partial<SerializedModel>);
   if (m.obsDim !== OBS_DIM || m.numActions !== NUM_ACTIONS) {
     return {
       ok: false,

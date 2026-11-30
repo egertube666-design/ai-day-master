@@ -5,7 +5,9 @@ import {
   appendDayNoteToRecord,
   applyBatchSlotsToDay,
   createEmptyRealDay,
+  mergeRealDayRecords,
   normalizeDayNotesLog,
+  sanitizeRealDayRecord,
 } from '../sim/realDays';
 import {
   buildBackupJsonString,
@@ -292,4 +294,200 @@ test('Rule 7 & Server Auto-Heal: JSON backup export/import merges non-destructiv
     true,
     'Detects when Dual-Storage holds days/notes missing after a server container restart'
   );
+
+  // Verify workDoneForToday & 0.05-step Borg precision pins survive sanitizeLoadedState
+  const dayWithWorkDone = { ...createEmptyRealDay('2026-11-30', '14:26'), workDoneForToday: true };
+  const sWork = sanitizeLoadedState({
+    energyBorg: 6.25,
+    dailyWillBorg: 7.35,
+    historyByDate: { '2026-11-30': dayWithWorkDone },
+  });
+  assert.equal(sWork.energyBorg, 6.25);
+  assert.equal(sWork.dailyWillBorg, 7.35);
+  assert.equal(sWork.historyByDate['2026-11-30']?.workDoneForToday, true);
+  assert.equal(sWork.physicsConfig.dailyDhyanaTargetHours, 0.5);
 });
+
+test('Dhyana Cold-Start Regression: marking Dhyana never wipes prior 58 slots or notes even if server cold-started empty', () => {
+  // 1. Client holds 58 logged slots + notes + workDoneForToday in Dual-Storage
+  let richLocalDay = createEmptyRealDay('2026-11-30', '14:26');
+  const priorIndices = Array.from({ length: 58 }, (_, idx) => idx + 15); // slots 15..72
+  richLocalDay = applyBatchSlotsToDay(
+    richLocalDay,
+    {
+      dateKey: '2026-11-30',
+      slotIndices: priorIndices,
+      actionId: ActionId.PULSE_WORK,
+      source: 'live',
+      wakeTimeHm: '14:26',
+      sleepHoursOverride: 10.78,
+      startBorg: { energyBorg: 6.25, dailyWillBorg: 7.5, burnBorg: 3.75, moodBorg: 6.25 },
+      endBorg: { energyBorg: 3.75, dailyWillBorg: 6.25, burnBorg: 6.25, moodBorg: 5.15 },
+    },
+    '2026-11-30T18:00:00.000Z'
+  );
+  richLocalDay.workDoneForToday = true;
+  richLocalDay = appendDayNoteToRecord(richLocalDay, {
+    id: 'note_before_dhyana',
+    text: 'Закончил рабочие блоки, сажусь в дхьяну на 30 минут',
+    timeHm: '18:10',
+    nowIso: '2026-11-30T18:10:00.000Z',
+  }).day;
+
+  // 2. User marks 30m of Dhyana (slots 73..74, ActionId.DHYANA = 9) with 4-block / 0.05-pin Borg scores
+  const localOptimistic = applyBatchSlotsToDay(
+    richLocalDay,
+    {
+      dateKey: '2026-11-30',
+      slotIndices: [73, 74],
+      actionId: ActionId.DHYANA,
+      source: 'live',
+      startBorg: { energyBorg: 3.75, dailyWillBorg: 6.25, burnBorg: 1.25, moodBorg: 7.05 },
+      endBorg: { energyBorg: 3.75, dailyWillBorg: 6.25, burnBorg: 1.25, moodBorg: 7.05 },
+      dayNote: 'Ровная тихая дхьяна 30м',
+    },
+    '2026-11-30T18:45:00.000Z'
+  );
+
+  // 3. Simulate worst-case cold-started server response that had lost disk state and returned ONLY the 2 Dhyana slots
+  const coldServerDay = applyBatchSlotsToDay(
+    createEmptyRealDay('2026-11-30'),
+    {
+      dateKey: '2026-11-30',
+      slotIndices: [73, 74],
+      actionId: ActionId.DHYANA,
+      source: 'live',
+      startBorg: { energyBorg: 3.75, dailyWillBorg: 6.25, burnBorg: 1.25, moodBorg: 7.05 },
+      endBorg: { energyBorg: 3.75, dailyWillBorg: 6.25, burnBorg: 1.25, moodBorg: 7.05 },
+      dayNote: 'Ровная тихая дхьяна 30м',
+    },
+    '2026-11-30T18:45:01.000Z'
+  );
+
+  // Non-destructive merge (used by updateSelectedRealDay without overwrite:true AND server readAndHealRealDay)
+  const reconciledDay = mergeRealDayRecords(localOptimistic, coldServerDay);
+  assert.equal(reconciledDay.stats.loggedSlots, 60, 'All 58 prior slots + 2 Dhyana slots must remain intact');
+  assert.equal(reconciledDay.stats.dhyanaHours, 0.5, 'Dhyana 30m (0.5h) is preserved');
+  assert.equal(reconciledDay.workDoneForToday, true, 'workDoneForToday flag survives');
+  assert.equal(reconciledDay.wakeTimeHm, '14:26', 'wakeTimeHm survives');
+  assert.equal(reconciledDay.sleepHoursOverride, 10.78, 'sleepHoursOverride survives');
+  assert.equal(normalizeDayNotesLog(reconciledDay).length, 2, 'Both pre-Dhyana note and Dhyana note survive');
+
+  // Round-trip through sanitizeRealDayRecord + sanitizeLoadedState (JSON stringify/parse)
+  const roundTrippedDay = sanitizeRealDayRecord(JSON.parse(JSON.stringify(reconciledDay)));
+  assert.ok(roundTrippedDay);
+  assert.equal(roundTrippedDay.stats.loggedSlots, 60);
+  const slot73 = roundTrippedDay.slots[73];
+  assert.ok(slot73);
+  assert.equal(slot73.actionId, ActionId.DHYANA);
+  assert.equal(slot73.moodBorg, 7.05, '0.05-precision Borg pin survives sanitization');
+
+  const fullState = sanitizeLoadedState({
+    activeTab: 'quests',
+    actualActionId: ActionId.DHYANA,
+    energyBorg: 3.75,
+    moodBorg: 7.05,
+    historyByDate: { '2026-11-30': roundTrippedDay },
+  });
+  assert.equal(fullState.actualActionId, ActionId.DHYANA);
+  assert.equal(fullState.historyByDate['2026-11-30'].stats.loggedSlots, 60);
+});
+
+test('Multi-day allDays bootstrap reconciliation hydrates missing days and preserves === prev on repeat call', () => {
+  let day29 = createEmptyRealDay('2026-11-29', '13:15');
+  day29 = applyBatchSlotsToDay(day29, {
+    dateKey: '2026-11-29',
+    slotIndices: [54, 55, 56, 57],
+    actionId: ActionId.PRACTICE_DEEP,
+    source: 'retroactive',
+  });
+
+  let day30 = createEmptyRealDay('2026-11-30', '14:26');
+  day30 = applyBatchSlotsToDay(day30, {
+    dateKey: '2026-11-30',
+    slotIndices: [73, 74],
+    actionId: ActionId.DHYANA,
+    source: 'live',
+  });
+
+  const emptyClient = sanitizeLoadedState({ activeTab: 'quests' }, '2026-11-30');
+  const summaryPayload = {
+    storageDir: 'data/real_days/',
+    indexFile: 'data/real_days/daily_stats_index.json',
+    gitTracked: true,
+    todayDateKey: '2026-11-30',
+    todayRecord: day30,
+    allDays: [day30, day29],
+    days: [],
+    rollingHistory: {
+      daysWithData: 2,
+      totalLoggedHoursAllTime: 1.5,
+      totalPracticeHoursAllTime: 1.0,
+      totalWorkHoursAllTime: 0,
+      rollingSleepHours7d: 9.1,
+      rollingSleepDebtHours: 0,
+      rollingPracticeHours7d: 1.0,
+      rollingWorkHours7d: 0,
+      rollingYoutubeHours7d: 0,
+      rollingCleanDayRatio7d: 1,
+    },
+  };
+
+  const hydrated = reconcileStateWithServerBootstrap(emptyClient, summaryPayload, null);
+  assert.notEqual(hydrated, emptyClient);
+  assert.equal(hydrated.historyByDate['2026-11-29']?.stats.loggedSlots, 4);
+  assert.equal(hydrated.historyByDate['2026-11-30']?.stats.dhyanaHours, 0.5);
+
+  const secondCall = reconcileStateWithServerBootstrap(hydrated, summaryPayload, null);
+  assert.equal(secondCall, hydrated, 'Second reconciliation with identical multi-day payload must return === prev');
+});
+
+test('Flexible .json backup import supports both data-only exports and standalone YYYY-MM-DD.json while keeping activeTab', () => {
+  const currentOnQuests = sanitizeLoadedState(
+    {
+      lastSavedAtMs: 10_000,
+      activeTab: 'quests',
+      selectedDateKey: '2026-11-30',
+    },
+    '2026-11-30'
+  );
+
+  // Case A: Standalone single-day file `2026-11-30.json`
+  let singleDayFile = createEmptyRealDay('2026-11-30', '14:26');
+  singleDayFile = applyBatchSlotsToDay(singleDayFile, {
+    dateKey: '2026-11-30',
+    slotIndices: [60, 61, 62, 63],
+    actionId: ActionId.WORK_DEEP,
+    source: 'retroactive',
+    dayNote: 'Импорт напрямую из 2026-11-30.json',
+  });
+
+  const afterSingleImport = mergeImportedBackupIntoState(
+    currentOnQuests,
+    JSON.parse(JSON.stringify(singleDayFile)),
+    20_000
+  );
+  assert.equal(afterSingleImport.activeTab, 'quests', 'Importing single-day JSON must not kick user out of quests tab');
+  assert.equal(afterSingleImport.historyByDate['2026-11-30']?.stats.loggedSlots, 4);
+  assert.equal(normalizeDayNotesLog(afterSingleImport.historyByDate['2026-11-30']).length, 1);
+
+  // Case B: Server data-only export `{ realDays: [...] }`
+  let prevDayExport = createEmptyRealDay('2026-11-29', '13:00');
+  prevDayExport = applyBatchSlotsToDay(prevDayExport, {
+    dateKey: '2026-11-29',
+    slotIndices: [70, 71],
+    actionId: ActionId.DHYANA,
+    source: 'live',
+  });
+
+  const afterServerExportImport = mergeImportedBackupIntoState(
+    afterSingleImport,
+    { realDays: [prevDayExport] },
+    30_000
+  );
+  assert.equal(afterServerExportImport.activeTab, 'quests', 'Importing server realDays export keeps activeTab === quests');
+  assert.equal(afterServerExportImport.historyByDate['2026-11-30']?.stats.loggedSlots, 4, 'Existing 2026-11-30 day stays intact');
+  assert.equal(afterServerExportImport.historyByDate['2026-11-29']?.stats.dhyanaHours, 0.5, 'Imported 2026-11-29 day is added');
+});
+
+

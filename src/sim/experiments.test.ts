@@ -3,15 +3,20 @@ import assert from 'node:assert/strict';
 import {
   borgToPct,
   calibratePhysicsFromCheckins,
+  computeBorgFromBlockFraction,
   computeDailyQuestsProgress,
   computeHoursAwakeFromWakeTime,
   DAILY_CALIBRATION_QUESTS,
   DAILY_CALIBRATION_TARGET_CHECKINS,
   DAILY_CALIBRATION_TARGET_HOURS,
   describeMoodFrom100,
+  ENERGY_FOUR_BLOCKS,
   formatLiveSleepDurationInput,
   formatLiveTimeColonInput,
   formatSleepDurationHm,
+  getBorgBlockCenter,
+  getBorgBlockIndex,
+  hasBorgPrecisionPin,
   isValidBorgScore,
   isValidSafeId,
   normalizeWakeTimeHm,
@@ -22,18 +27,47 @@ import {
 } from './experiments';
 import { ActionId } from './types';
 
-test('Borg CR10 / 0-10 NRS validates 0.5 steps and maps cleanly to 0..100', () => {
+test('Borg CR10 / 4-Block 0-10 NRS validates 0.05 precision-pin steps and maps cleanly to 0..100%', () => {
   assert.equal(isValidBorgScore(0), true);
-  assert.equal(isValidBorgScore(3.5), true);
+  assert.equal(isValidBorgScore(1.25), true);
+  assert.equal(isValidBorgScore(3.75), true);
+  assert.equal(isValidBorgScore(6.25), true);
+  assert.equal(isValidBorgScore(8.75), true);
+  assert.equal(isValidBorgScore(7.35), true);
   assert.equal(isValidBorgScore(10), true);
-  assert.equal(isValidBorgScore(3.3), false);
+  assert.equal(isValidBorgScore(3.33), false);
   assert.equal(isValidBorgScore(-0.5), false);
   assert.equal(isValidBorgScore(10.5), false);
   assert.equal(isValidBorgScore(Number.NaN), false);
 
   assert.equal(borgToPct(3.0), 30);
-  assert.equal(borgToPct(4.5), 45);
+  assert.equal(borgToPct(6.25), 62.5);
+  assert.equal(borgToPct(8.75), 87.5);
   assert.equal(borgToPct(10), 100);
+
+  // 4-block centers, indices, precision-pin detection, and sub-block double-click clamping
+  assert.equal(getBorgBlockIndex(1.25), 0);
+  assert.equal(getBorgBlockIndex(3.75), 1);
+  assert.equal(getBorgBlockIndex(6.25), 2);
+  assert.equal(getBorgBlockIndex(8.75), 3);
+  assert.equal(getBorgBlockCenter(2), 6.25);
+  assert.equal(hasBorgPrecisionPin(6.25), false);
+  assert.equal(hasBorgPrecisionPin(6.85), true);
+
+  // Double-click at right edge (1.0) of block 2 [5.0..7.5] stays strictly inside block 2 (7.45)
+  const rightEdgeBlock2 = computeBorgFromBlockFraction(2, 1.0);
+  assert.equal(rightEdgeBlock2, 7.45);
+  assert.equal(getBorgBlockIndex(rightEdgeBlock2), 2);
+  assert.equal(hasBorgPrecisionPin(rightEdgeBlock2), true);
+
+  // Double-click at right edge (1.0) of block 3 [7.5..10.0] reaches 10.0
+  assert.equal(computeBorgFromBlockFraction(3, 1.0), 10.0);
+  assert.equal(ENERGY_FOUR_BLOCKS.length, 4);
+
+  // D-06 neutral pre-sleep Dhyana quest is registered
+  const dhyanaQuest = DAILY_CALIBRATION_QUESTS.find((q) => q.id === 'quest_dhyana_daily');
+  assert.ok(dhyanaQuest, 'Expected D-06 quest_dhyana_daily');
+  assert.equal(dhyanaQuest.defaultActionId, ActionId.DHYANA);
 
   assert.equal(describeMoodFrom100(12).labelRu, 'ЗЛОСТЬ / ГРУСТЬ');
   assert.equal(describeMoodFrom100(40).labelRu, 'ГРУСТНО-НЕЙТР.');
@@ -144,7 +178,7 @@ test('Safe ID and session/checkin payload validators block path traversal and ma
     assert.equal(validCheckin.data.note, 'утром малый бак примерно на 30%');
   }
 
-  // Reject invalid burnIntensityBorg (not 0.5 step)
+  // Reject invalid burnIntensityBorg (not 0.05 step)
   const badBurn = validateCheckinPayload({
     sessionId: 'sess_test_1234',
     questId: 'quest_coma_recovery',
@@ -155,7 +189,7 @@ test('Safe ID and session/checkin payload validators block path traversal and ma
     moodBorg: 4,
     resistanceBorg: 4,
     cravingBorg: 4,
-    burnIntensityBorg: 7.3,
+    burnIntensityBorg: 7.333,
   });
   assert.equal(badBurn.ok, false);
 

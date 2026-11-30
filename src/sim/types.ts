@@ -8,9 +8,10 @@ export enum ActionId {
   CHORES = 6,
   CLEAN_REST = 7,
   CHEAP_DOPAMINE = 8,
+  DHYANA = 9,
 }
 
-export const NUM_ACTIONS = 9;
+export const NUM_ACTIONS = 10;
 export const OBS_DIM = 30;
 export const TICKS_PER_DAY = 96; // 15-minute intervals
 
@@ -106,6 +107,15 @@ export const ACTION_META: Record<ActionId, ActionMeta> = {
     color: '#EF4444',
     descriptionRu: 'Дешёвый дофамин. Не восстанавливает волю, запускает эффект «первой чипсины» (+35 тяги).',
   },
+  [ActionId.DHYANA]: {
+    id: ActionId.DHYANA,
+    key: 'DHYANA',
+    labelRu: 'Дхьяна (медитация)',
+    shortRu: 'Дхьяна',
+    station: 'practice_mat',
+    color: '#D946EF',
+    descriptionRu: '30–60 мин/день: в ~92% чистит самскары (временная просадка настроения вплоть до 0), в 5–10% даёт глубокий прорыв и тишину.',
+  },
 };
 
 export type MentalBreakType = 'NONE' | 'MINOR' | 'MAJOR' | 'EXTREME';
@@ -125,6 +135,7 @@ export interface PhysicsConfig {
   goalHours: number;
   dailyWorkTargetHours: number;
   dailyChoresTargetHours: number;
+  dailyDhyanaTargetHours?: number; // Daily minimum Dhyana target in hours (default 0.5h = 30m, sweet spot 30-60m)
   baseWillpowerCap: number; // W_max at Habit=0 (default 38)
   habitWillpowerBonus: number; // extra W_max at Habit=1 (default 34)
   overdraftMultiplier: number; // Macro_Will drain multiplier when Daily_Will == 0 (default 2.2)
@@ -151,6 +162,7 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   goalHours: 2000,
   dailyWorkTargetHours: 3.0,
   dailyChoresTargetHours: 1.75,
+  dailyDhyanaTargetHours: 0.5,
   baseWillpowerCap: 38,
   habitWillpowerBonus: 26,
   overdraftMultiplier: 2.2,
@@ -252,6 +264,8 @@ export interface SimState {
   // Quotas & debts
   workTodayHours: number;
   practiceTodayHours: number;
+  dhyanaTodayHours?: number;
+  dhyanaBreakthroughTicks?: number;
   choresTodayHours: number;
   mealsToday: number;
   dopamineTodayHours: number;

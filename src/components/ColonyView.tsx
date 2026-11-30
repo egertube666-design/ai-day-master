@@ -69,6 +69,7 @@ interface ColonyViewProps {
   onUploadCsv?: (csvText: string, fileName: string) => void;
   // Real-day props
   todayDateKey: string;
+  liveNowMs?: number;
   realDayRecord: RealDayRecord;
   realDaysList: RealDayIndexRow[];
   rollingHistory: RollingRealHistorySummary;
@@ -156,6 +157,7 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
   onUpdateConfig,
   onUploadCsv,
   todayDateKey,
+  liveNowMs,
   realDayRecord,
   realDaysList,
   rollingHistory,
@@ -166,15 +168,22 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Live wall-clock refresh for "Мой реальный день"
-  const [wallClock, setWallClock] = useState<{ slot: number; hm: string }>(() => getCurrentWallClockSlot());
+  const [wallClock, setWallClock] = useState<{ slot: number; hm: string }>(() =>
+    getCurrentWallClockSlot(liveNowMs !== undefined ? new Date(liveNowMs) : new Date())
+  );
   useEffect(() => {
-    const id = window.setInterval(() => setWallClock(getCurrentWallClockSlot()), 15_000);
+    if (liveNowMs !== undefined) {
+      setWallClock(getCurrentWallClockSlot(new Date(liveNowMs)));
+    }
+  }, [liveNowMs]);
+  useEffect(() => {
+    const id = window.setInterval(() => setWallClock(getCurrentWallClockSlot()), 5_000);
     return () => window.clearInterval(id);
   }, []);
 
   // Real-day scrubber state: tracks live wall-clock on today unless user scrubs slider or rolls back date
   const [isRealLiveFollow, setIsRealLiveFollow] = useState<boolean>(true);
-  const [realScrubSlot, setRealScrubSlot] = useState<number>(() => getCurrentWallClockSlot().slot);
+  const [realScrubSlot, setRealScrubSlot] = useState<number>(() => wallClock.slot);
 
   useEffect(() => {
     if (realDayRecord.dateKey === todayDateKey && isRealLiveFollow) {
@@ -680,6 +689,9 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-xs bg-[#A78BFA]" />Отдых
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-xs bg-[#D946EF]" />Дхьяна
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-xs bg-[#EF4444]" />Срыв/YouTube

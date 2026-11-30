@@ -15,8 +15,10 @@ import {
   computeWakingOnionContext,
   createEmptyRealDay,
   extractCalibrationCheckinsFromRealDays,
+  extractPersonalReplaySamplesFromRealDays,
   findMissedSlotIndices,
   getEffectiveDaySleepHours,
+  interpolateRealDayBorgTrajectory,
   isValidDateKey,
   mergeRealDayRecords,
   normalizeDayNotesLog,
@@ -27,6 +29,8 @@ import {
   slotRangeToLabel,
   validateBatchSlotsPayload,
 } from './realDays';
+import { createRng } from './lifeEnv';
+import { MaskablePPOAgent } from '../rl/ppo';
 
 function checkGitIgnoreWithProjectRules(pathsToCheck: string[]): Record<string, boolean> {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chronos-gitignore-test-'));
@@ -357,5 +361,99 @@ test('Message 29 & 30: borgMode "none" skips Borg stats, "auto_end" interpolates
   assert.equal(gitRes['data/real_days/notes_journal.jsonl'], false);
 });
 
+test('Message 33 & 34: interpolateRealDayBorgTrajectory smoothly interpolates 4-block Borg gaps for RL & workDoneForToday leaves training data clean', () => {
+  const dna = buildFallbackDNA();
+  const cfg = DEFAULT_PHYSICS_CONFIG;
+  let day = createEmptyRealDay('2026-11-30', '14:00');
 
+  // Sleep 05:00..14:00 (slots 20..55), with a rating at slot 55
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: Array.from({ length: 36 }, (_, i) => 20 + i),
+    actionId: ActionId.SLEEP,
+    source: 'retroactive',
+    borgMode: 'none',
+    wakeTimeHm: '14:00',
+  });
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [55],
+    actionId: ActionId.SLEEP,
+    source: 'retroactive',
+    startBorg: { energyBorg: 1.25, dailyWillBorg: 1.25, burnBorg: 1.25, moodBorg: 1.25 },
+    endBorg: { energyBorg: 1.25, dailyWillBorg: 1.25, burnBorg: 1.25, moodBorg: 1.25 },
+  });
 
+  // Waking slot 56 (14:00): Block 3 (6.25 = 62.5%)
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [56],
+    actionId: ActionId.WORK_DEEP,
+    source: 'live',
+    startBorg: { energyBorg: 6.25, dailyWillBorg: 6.25, burnBorg: 1.25, moodBorg: 6.25 },
+    endBorg: { energyBorg: 6.25, dailyWillBorg: 6.25, burnBorg: 1.25, moodBorg: 6.25 },
+  });
+
+  // Unrated waking gap slots 57..59 (borgMode: 'none')
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [57, 58, 59],
+    actionId: ActionId.WORK_DEEP,
+    source: 'retroactive',
+    borgMode: 'none',
+  });
+
+  // Slot 60 (15:00): Block 2 (3.75 = 37.5%)
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [60],
+    actionId: ActionId.WORK_DEEP,
+    source: 'live',
+    startBorg: { energyBorg: 3.75, dailyWillBorg: 3.75, burnBorg: 3.75, moodBorg: 3.75 },
+    endBorg: { energyBorg: 3.75, dailyWillBorg: 3.75, burnBorg: 3.75, moodBorg: 3.75 },
+  });
+
+  // Unrated rest slot 61 -> Slot 62 (Block 4 = 8.75 = 87.5%)
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [61],
+    actionId: ActionId.CLEAN_REST,
+    source: 'retroactive',
+    borgMode: 'none',
+  });
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [62],
+    actionId: ActionId.CLEAN_REST,
+    source: 'live',
+    startBorg: { energyBorg: 8.75, dailyWillBorg: 6.25, burnBorg: 1.25, moodBorg: 8.75 },
+    endBorg: { energyBorg: 8.75, dailyWillBorg: 6.25, burnBorg: 1.25, moodBorg: 8.75 },
+  });
+
+  // Also log 2 pre-sleep Dhyana slots (0.5h) and toggle workDoneForToday = true
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [90, 91],
+    actionId: ActionId.DHYANA,
+    source: 'live',
+    borgMode: 'none',
+  });
+  day = { ...day, workDoneForToday: true };
+
+  assert.equal(day.stats.dhyanaHours, 0.5);
+  assert.equal(day.stats.workHours, 1.25, 'workDoneForToday must NOT alter logged workHours');
+
+  const interp = interpolateRealDayBorgTrajectory(day);
+  // Midpoint slot 58 between 6.25 (slot 56) and 3.75 (slot 60) -> exact 5.0 (50%) while raw slot stays null!
+  assert.equal(day.slots[58]?.energyBorg, null);
+  assert.equal(interp[58]?.energyBorg, 5.0);
+  // Midpoint slot 61 between 3.75 (slot 60) and 8.75 (slot 62) -> exact 6.25 (62.5%)!
+  assert.equal(interp[61]?.energyBorg, 6.25);
+
+  // Personal replay samples extract cleanly and train PPO actor without throwing or NaNs
+  const samples = extractPersonalReplaySamplesFromRealDays([day], cfg, dna);
+  assert.ok(samples.length >= 5, `Expected >=5 personal replay samples, got ${samples.length}`);
+  const agent = new MaskablePPOAgent(32, 7);
+  const stepsUsed = agent.trainOnPersonalReplay(samples, createRng(7));
+  assert.ok(stepsUsed > 0);
+});

@@ -140,7 +140,7 @@ export const TrainingLabView: React.FC<TrainingLabViewProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <h1 className="text-xl font-bold text-[#F8FAFC]">
-              Лаборатория обучения MaskablePPO (нейросеть 26 → {activeModel.hiddenDim} → {activeModel.hiddenDim} → 9)
+              Лаборатория обучения MaskablePPO (нейросеть 30 → {activeModel.hiddenDim} → {activeModel.hiddenDim} → 10)
             </h1>
             <p className="text-sm text-[#94A3B8]">
               Настоящее обучение с подкреплением (Actor-Critic + GAE + Adam) в Web Worker без блокировки интерфейса.

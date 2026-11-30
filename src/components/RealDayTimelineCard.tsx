@@ -11,12 +11,20 @@ import {
 } from '../sim/realDays';
 import { computeLiveSlotCursor } from '../utils/slotTimelineAndChime';
 
+export interface PlannedQuestTimelinePreview {
+  code: string;
+  titleRu: string;
+  slotIndices: number[];
+  color: string;
+}
+
 export interface RealDayTimelineGridProps {
   todayDateKey: string;
   selectedDay: RealDayRecord;
   wakeTimeHm: string;
   selectedSlots: number[];
   nowMs?: number;
+  plannedQuestPreview?: PlannedQuestTimelinePreview | null;
   onChangeSelectedSlots: (slots: number[], meta?: { isAutoSingleSlot?: boolean }) => void;
   onClearSlots: (dateKey: string, slotIndices: number[]) => Promise<void>;
   busy?: boolean;
@@ -47,6 +55,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
   wakeTimeHm,
   selectedSlots,
   nowMs,
+  plannedQuestPreview = null,
   onChangeSelectedSlots,
   onClearSlots,
   busy = false,
@@ -98,6 +107,10 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
 
   const missedSet = useMemo(() => new Set(missedSlotsList), [missedSlotsList]);
   const selectedSet = useMemo(() => new Set(selectedSlots), [selectedSlots]);
+  const plannedSet = useMemo(
+    () => new Set(isToday && plannedQuestPreview ? plannedQuestPreview.slotIndices : []),
+    [isToday, plannedQuestPreview]
+  );
 
   const handleCellToggle = (slot: number, shiftKey: boolean) => {
     if (shiftKey && anchorSlot !== null) {
@@ -204,7 +217,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
               data-testid="select-now-slot-btn"
               onClick={() => {
                 setAnchorSlot(nowSlot);
-                onChangeSelectedSlots([nowSlot], { isAutoSingleSlot: false });
+                onChangeSelectedSlots([nowSlot], { isAutoSingleSlot: true });
               }}
               className={`px-2.5 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer font-mono tabular-nums ${
                 isNowSelected
@@ -336,6 +349,8 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                         const isNow = nowSlot === slot;
                         const isWake = wakeSlot === slot;
                         const isMissed = !entry && missedSet.has(slot);
+                        const isPlannedQuest = !entry && plannedSet.has(slot);
+                        const plannedColor = plannedQuestPreview?.color ?? '#D946EF';
                         const meta = entry ? ACTION_META[entry.actionId] : null;
                         const hm = slotIndexToHm(slot);
 
@@ -347,14 +362,22 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                               ? '#1A2438'
                               : '#151E2E';
 
+                        const hatchedStyle =
+                          isPlannedQuest && !meta
+                            ? {
+                                backgroundImage: `repeating-linear-gradient(135deg, ${plannedColor}48 0px, ${plannedColor}48 3px, rgba(15,23,42,0.88) 3px, rgba(15,23,42,0.88) 7px)`,
+                              }
+                            : undefined;
+
                         return (
                           <button
                             key={slot}
                             type="button"
                             data-slot-index={slot}
                             data-selected={isSel ? 'true' : 'false'}
+                            data-quest-hatched={isPlannedQuest ? 'true' : undefined}
                             aria-pressed={isSel}
-                            aria-label={`Слот ${hm} ${meta ? meta.shortRu : isMissed ? 'пропущено' : 'пусто'}${isSel ? ' · выбран' : ''}${isNow ? ` · сейчас ${liveCursor.currentHm}` : ''}${entry?.note ? ` · заметка: ${entry.note}` : ''}`}
+                            aria-label={`Слот ${hm} ${meta ? meta.shortRu : isPlannedQuest ? `план квеста ${plannedQuestPreview?.code}` : isMissed ? 'пропущено' : 'пусто'}${isSel ? ' · выбран' : ''}${isNow ? ` · сейчас ${liveCursor.currentHm}` : ''}${entry?.note ? ` · заметка: ${entry.note}` : ''}`}
                             title={`${slotRangeToLabel([slot])} — ${
                               meta
                                 ? `${meta.labelRu}${
@@ -362,9 +385,11 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                                       ? ` · бак ${entry.dailyWillBorg}/10`
                                       : ''
                                   }${entry?.note ? ` · «${entry.note}»` : ''}`
-                                : isMissed
-                                  ? 'Пропущенный слот (клик или зажми ЛКМ)'
-                                  : 'Не заполнено'
+                                : isPlannedQuest
+                                  ? `План квеста ${plannedQuestPreview?.code}: ${plannedQuestPreview?.titleRu}`
+                                  : isMissed
+                                    ? 'Пропущенный слот (клик или зажми ЛКМ)'
+                                    : 'Не заполнено'
                             }${isNow ? ` · Сейчас ${liveCursor.currentHm} (${liveCursor.minutesIntoSlot.toFixed(1)}/15 мин)` : ''}`}
                             onPointerDown={(e) => {
                               if (e.button !== 0) return;
@@ -404,7 +429,11 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                             }}
                             style={{
                               backgroundColor: cellBg,
-                              opacity: isSel ? 1 : meta ? 0.94 : isMissed ? 0.92 : 0.72,
+                              ...hatchedStyle,
+                              opacity: isSel ? 1 : meta ? 0.94 : isPlannedQuest ? 0.96 : isMissed ? 0.92 : 0.72,
+                              ...(isPlannedQuest && !isSel
+                                ? { borderColor: `${plannedColor}99` }
+                                : {}),
                             }}
                             className={`h-6 rounded-[3px] transition-all duration-100 cursor-pointer relative overflow-visible ${
                               isSel
@@ -415,9 +444,11 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                                   ? 'ring-1 ring-[#FBBF24]'
                                   : isNow
                                     ? 'ring-1 ring-white/55'
-                                    : isMissed
-                                      ? 'border border-dashed border-[#38BDF8]/40 hover:border-[#38BDF8]'
-                                      : 'hover:opacity-100'
+                                    : isPlannedQuest
+                                      ? 'border border-dashed hover:opacity-100'
+                                      : isMissed
+                                        ? 'border border-dashed border-[#38BDF8]/40 hover:border-[#38BDF8]'
+                                        : 'hover:opacity-100'
                             }`}
                           >
                             {/* Unmistakable center target marker on selected slot(s) */}
@@ -491,17 +522,35 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
             </span>
             <span>Выбранный слот для записи</span>
           </span>
+          {isToday && plannedQuestPreview && plannedSet.size > 0 && (
+            <span
+              className="inline-flex items-center gap-1.5 text-[#E2E8F0]"
+              data-testid="planned-quest-hatch-legend"
+            >
+              <span
+                className="w-3 h-2.5 rounded-[2px] border border-dashed"
+                style={{
+                  borderColor: plannedQuestPreview.color,
+                  backgroundImage: `repeating-linear-gradient(135deg, ${plannedQuestPreview.color}66 0px, ${plannedQuestPreview.color}66 2px, rgba(15,23,42,0.9) 2px, rgba(15,23,42,0.9) 5px)`,
+                }}
+              />
+              <span>
+                План {plannedQuestPreview.code} ({plannedSet.size} сл. · {(plannedSet.size * 0.25).toFixed(2)} ч)
+              </span>
+            </span>
+          )}
         </div>
         <span className="font-mono tabular-nums text-[#64748B]">
           Покрытие суток: {st.loggedHours.toFixed(2)} / 24 ч ({st.coveragePct}%)
         </span>
       </div>
 
-      <div className="grid grid-cols-3 sm:grid-cols-7 gap-x-4 gap-y-2 pt-2 border-t border-[#1E293B] text-xs">
+      <div className="grid grid-cols-4 sm:grid-cols-8 gap-x-3 gap-y-2 pt-2 border-t border-[#1E293B] text-xs">
         {[
           { label: 'Сон', val: `${effectiveSleep.toFixed(2)} ч`, color: '#818CF8' },
           { label: 'Работа', val: `${st.workHours.toFixed(2)} ч`, color: '#10B981' },
           { label: 'Практика', val: `${st.practiceHours.toFixed(2)} ч`, color: '#38BDF8' },
+          { label: 'Дхьяна', val: `${(st.dhyanaHours ?? 0).toFixed(2)} ч`, color: '#D946EF' },
           { label: 'Еда / быт', val: `${st.mealChoresHours.toFixed(2)} ч (${st.mealsCount}×)`, color: '#F59E0B' },
           { label: 'Отдых', val: `${st.cleanRestHours.toFixed(2)} ч`, color: '#34D399' },
           {

@@ -6,12 +6,12 @@ import {
   SerializedModel,
 } from '../sim/types';
 import {
+  coerceSoftBorgScore,
   ExperimentCheckin,
   ExperimentSession,
   ExperimentsSummaryResponse,
   formatSleepDurationHm,
   getTodayDateKey,
-  isValidBorgScore,
   isValidSafeId,
   normalizeWakeTimeHm,
   parseSleepDurationHours,
@@ -165,6 +165,7 @@ function sanitizePhysicsConfig(raw: unknown): PhysicsConfig {
   return {
     goalHours: num('goalHours', 100, 20000),
     dailyWorkTargetHours: num('dailyWorkTargetHours', 0, 16),
+    dailyDhyanaTargetHours: num('dailyDhyanaTargetHours', 0, 4),
     dailyChoresTargetHours: num('dailyChoresTargetHours', 0, 12),
     baseWillpowerCap: num('baseWillpowerCap', 5, 250),
     habitWillpowerBonus: num('habitWillpowerBonus', 0, 250),
@@ -250,6 +251,11 @@ function sanitizeSessionItem(raw: unknown): ExperimentSession | null {
 function sanitizeCheckinItem(raw: unknown): ExperimentCheckin | null {
   if (!raw || typeof raw !== 'object') return null;
   const c = raw as Record<string, unknown>;
+  const energyBorg = coerceSoftBorgScore(c.energyBorg);
+  const dailyWillBorg = coerceSoftBorgScore(c.dailyWillBorg);
+  const moodBorg = coerceSoftBorgScore(c.moodBorg);
+  const resistanceBorg = coerceSoftBorgScore(c.resistanceBorg);
+  const cravingBorg = coerceSoftBorgScore(c.cravingBorg);
   if (
     typeof c.id !== 'string' ||
     !isValidSafeId(c.id) ||
@@ -260,11 +266,11 @@ function sanitizeCheckinItem(raw: unknown): ExperimentCheckin | null {
     !Number.isInteger(c.actualActionId) ||
     c.actualActionId < 0 ||
     c.actualActionId >= NUM_ACTIONS ||
-    !isValidBorgScore(c.energyBorg) ||
-    !isValidBorgScore(c.dailyWillBorg) ||
-    !isValidBorgScore(c.moodBorg) ||
-    !isValidBorgScore(c.resistanceBorg) ||
-    !isValidBorgScore(c.cravingBorg)
+    energyBorg === null ||
+    dailyWillBorg === null ||
+    moodBorg === null ||
+    resistanceBorg === null ||
+    cravingBorg === null
   ) {
     return null;
   }
@@ -289,14 +295,14 @@ function sanitizeCheckinItem(raw: unknown): ExperimentCheckin | null {
         ? (c.aiRecommendedActionId as ActionId)
         : null,
     followedAi: typeof c.followedAi === 'boolean' ? c.followedAi : null,
-    energyBorg: c.energyBorg,
-    dailyWillBorg: c.dailyWillBorg,
+    energyBorg,
+    dailyWillBorg,
     macroWillKnown: Boolean(c.macroWillKnown),
-    macroWillBorg: isValidBorgScore(c.macroWillBorg) ? c.macroWillBorg : null,
-    moodBorg: c.moodBorg,
-    resistanceBorg: c.resistanceBorg,
-    cravingBorg: c.cravingBorg,
-    burnIntensityBorg: isValidBorgScore(c.burnIntensityBorg) ? c.burnIntensityBorg : c.resistanceBorg,
+    macroWillBorg: coerceSoftBorgScore(c.macroWillBorg),
+    moodBorg,
+    resistanceBorg,
+    cravingBorg,
+    burnIntensityBorg: coerceSoftBorgScore(c.burnIntensityBorg) ?? resistanceBorg,
     workDoneTodayHours:
       typeof c.workDoneTodayHours === 'number' && Number.isFinite(c.workDoneTodayHours)
         ? Math.max(0, Math.min(24, Number(c.workDoneTodayHours.toFixed(2))))
@@ -350,6 +356,18 @@ export function sanitizeLoadedState(
         : clean;
     }
   }
+  // Support direct import of a single `YYYY-MM-DD.json` RealDayRecord or `{ day: RealDayRecord }`
+  const singleDayCandidates = [r.day, r];
+  for (const candidate of singleDayCandidates) {
+    if (candidate && typeof candidate === 'object' && Array.isArray((candidate as Record<string, unknown>).slots)) {
+      const cleanSingle = sanitizeRealDayRecord(candidate);
+      if (cleanSingle) {
+        historyByDate[cleanSingle.dateKey] = historyByDate[cleanSingle.dateKey]
+          ? mergeRealDayRecords(historyByDate[cleanSingle.dateKey], cleanSingle)
+          : cleanSingle;
+      }
+    }
+  }
 
   const sessionsMap = new Map<string, ExperimentSession>();
   const rawSessions = Array.isArray(r.sessions) ? r.sessions : [];
@@ -372,7 +390,7 @@ export function sanitizeLoadedState(
   }
 
   const cleanBorgOrDefault = (val: unknown, fallback: number): number =>
-    isValidBorgScore(val) ? val : fallback;
+    coerceSoftBorgScore(val) ?? fallback;
 
   const rawWake = typeof r.wakeTimeHm === 'string' ? normalizeWakeTimeHm(r.wakeTimeHm) : null;
   let sleepDurationHm: string | null = null;
@@ -545,6 +563,7 @@ function isRealDayEqual(a: RealDayRecord | undefined, b: RealDayRecord): boolean
   if (a.updatedAt !== b.updatedAt) return false;
   if (a.wakeTimeHm !== b.wakeTimeHm) return false;
   if ((a.sleepHoursOverride ?? null) !== (b.sleepHoursOverride ?? null)) return false;
+  if (Boolean(a.workDoneForToday) !== Boolean(b.workDoneForToday)) return false;
   if (a.dayNote !== b.dayNote) return false;
   if ((a.notesLog?.length ?? 0) !== (b.notesLog?.length ?? 0)) return false;
   if (a.stats.loggedSlots !== b.stats.loggedSlots) return false;
@@ -566,35 +585,58 @@ export function reconcileStateWithServerBootstrap(
   let nextWake = prev.wakeTimeHm;
   let nextSleep = prev.sleepDurationHm;
 
-  if (serverRealDays?.todayRecord) {
-    const srvToday = sanitizeRealDayRecord(serverRealDays.todayRecord);
-    if (srvToday) {
+  if (serverRealDays) {
+    const rawServerDays: unknown[] = [];
+    if (Array.isArray(serverRealDays.allDays)) {
+      rawServerDays.push(...serverRealDays.allDays);
+    }
+    if (serverRealDays.todayRecord) {
+      rawServerDays.push(serverRealDays.todayRecord);
+    }
+
+    let mutatedHistory: Record<string, RealDayRecord> | null = null;
+    for (const rawDay of rawServerDays) {
+      const srvDay = sanitizeRealDayRecord(rawDay);
+      if (!srvDay) continue;
       const hasSrvData =
-        srvToday.stats.loggedSlots > 0 ||
-        (srvToday.notesLog?.length ?? 0) > 0 ||
-        Boolean(srvToday.wakeTimeHm) ||
-        (srvToday.sleepHoursOverride !== null && srvToday.sleepHoursOverride !== undefined);
-      const localToday = prev.historyByDate[srvToday.dateKey];
-      if (hasSrvData || localToday) {
-        const mergedToday = localToday ? mergeRealDayRecords(localToday, srvToday) : srvToday;
-        if (!isRealDayEqual(localToday, mergedToday)) {
-          nextHistory = { ...nextHistory, [srvToday.dateKey]: mergedToday };
-          changed = true;
+        srvDay.stats.loggedSlots > 0 ||
+        (srvDay.notesLog?.length ?? 0) > 0 ||
+        Boolean(srvDay.dayNote) ||
+        Boolean(srvDay.wakeTimeHm) ||
+        Boolean(srvDay.workDoneForToday) ||
+        (srvDay.sleepHoursOverride !== null && srvDay.sleepHoursOverride !== undefined);
+      const currentMap = mutatedHistory ?? nextHistory;
+      const localDay = currentMap[srvDay.dateKey];
+      if (!hasSrvData && !localDay) continue;
+
+      const mergedDay = localDay ? mergeRealDayRecords(localDay, srvDay) : srvDay;
+      if (!isRealDayEqual(localDay, mergedDay)) {
+        if (!mutatedHistory) {
+          mutatedHistory = { ...nextHistory };
         }
-        if (!nextWake && mergedToday.wakeTimeHm) {
-          nextWake = mergedToday.wakeTimeHm;
+        mutatedHistory[srvDay.dateKey] = mergedDay;
+        changed = true;
+      }
+
+      if (srvDay.dateKey === prev.selectedDateKey || srvDay.dateKey === serverRealDays.todayDateKey) {
+        if (!nextWake && mergedDay.wakeTimeHm) {
+          nextWake = mergedDay.wakeTimeHm;
           changed = true;
         }
         if (
           !nextSleep &&
-          mergedToday.sleepHoursOverride !== null &&
-          mergedToday.sleepHoursOverride !== undefined &&
-          mergedToday.sleepHoursOverride > 0
+          mergedDay.sleepHoursOverride !== null &&
+          mergedDay.sleepHoursOverride !== undefined &&
+          mergedDay.sleepHoursOverride > 0
         ) {
-          nextSleep = formatSleepDurationHm(mergedToday.sleepHoursOverride);
+          nextSleep = formatSleepDurationHm(mergedDay.sleepHoursOverride);
           changed = true;
         }
       }
+    }
+
+    if (mutatedHistory) {
+      nextHistory = mutatedHistory;
     }
   }
 
@@ -813,20 +855,30 @@ export async function hydrateFromDualStorage(
   const reconciled = reconcileStates(parsedLocal, idbState);
   if (!reconciled) return null;
 
-  // Auto-heal missing or older mirror immediately
+  // Auto-heal missing or older mirror immediately across BOTH localStorage and IndexedDB
   const stamped: PersistedAppState = {
     ...reconciled,
     version: CURRENT_SCHEMA_VERSION,
     lastSavedAtMs: reconciled.lastSavedAtMs || Date.now(),
   };
-  if (!parsedLocal && typeof window !== 'undefined') {
+  const shouldHealLocal =
+    !parsedLocal ||
+    (idbState !== null &&
+      (idbState.lastSavedAtMs > parsedLocal.lastSavedAtMs ||
+        countStateRecords(stamped) > countStateRecords(parsedLocal)));
+  if (shouldHealLocal && typeof window !== 'undefined') {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(stamped));
     } catch {
       // Ignore quota errors
     }
   }
-  if (!idbState || (parsedLocal && parsedLocal.lastSavedAtMs > idbState.lastSavedAtMs)) {
+  const shouldHealIdb =
+    !idbState ||
+    (parsedLocal !== null &&
+      (parsedLocal.lastSavedAtMs > idbState.lastSavedAtMs ||
+        countStateRecords(stamped) > countStateRecords(idbState)));
+  if (shouldHealIdb) {
     await writeIdbState(stamped);
   }
   return stamped;
@@ -849,6 +901,7 @@ export function needsDualStateToServerSync(
       (d.notesLog?.length ?? 0) > 0 ||
       Boolean(d.dayNote) ||
       Boolean(d.wakeTimeHm) ||
+      Boolean(d.workDoneForToday) ||
       (d.sleepHoursOverride !== null && d.sleepHoursOverride !== undefined);
     if (!hasData) continue;
 
@@ -856,6 +909,7 @@ export function needsDualStateToServerSync(
     if (!sRow) return true;
     if (d.stats.loggedSlots > sRow.stats.loggedSlots) return true;
     if ((d.notesLog?.length ?? 0) > (sRow.notesCount ?? 0)) return true;
+    if (Boolean(d.workDoneForToday) !== Boolean(sRow.workDoneForToday)) return true;
     if ((d.updatedAt || '') > (sRow.updatedAt || '')) return true;
   }
 
@@ -934,10 +988,39 @@ export function mergeImportedBackupIntoState(
   rawImported: unknown,
   nowMs: number = Date.now()
 ): PersistedAppState {
-  const sanitizedImport = sanitizeLoadedState(rawImported);
-  const stampedImport: PersistedAppState = {
-    ...sanitizedImport,
+  const rawObj = rawImported && typeof rawImported === 'object' ? (rawImported as Record<string, unknown>) : {};
+  const hasFullPersistedState =
+    Boolean(rawObj.persistedState && typeof rawObj.persistedState === 'object') ||
+    typeof rawObj.activeTab === 'string' ||
+    Boolean(rawObj.historyByDate && typeof rawObj.historyByDate === 'object');
+
+  const sanitizedImport = sanitizeLoadedState(rawImported, current.selectedDateKey);
+  if (hasFullPersistedState) {
+    // Keep user on their current activeTab (e.g. 'quests') while applying newer scalar settings & merging all days/notes
+    const stampedImport: PersistedAppState = {
+      ...sanitizedImport,
+      activeTab: current.activeTab,
+      lastSavedAtMs: nowMs,
+    };
+    return reconcileStates(current, stampedImport) ?? stampedImport;
+  }
+
+  // Data-only export (`/api/real-days/export`, `/api/experiments/export`, or standalone `YYYY-MM-DD.json`):
+  // Keep `current` scalar UI preferences as primary while merging all imported days, notes, sessions, and checkins!
+  const importedDates = Object.keys(sanitizedImport.historyByDate).sort((a, b) => b.localeCompare(a));
+  const preferredDateKey =
+    current.historyByDate[current.selectedDateKey]?.stats.loggedSlots
+      ? current.selectedDateKey
+      : (importedDates[0] ?? current.selectedDateKey);
+
+  const primaryCurrent: PersistedAppState = {
+    ...current,
+    selectedDateKey: preferredDateKey,
     lastSavedAtMs: nowMs,
   };
-  return reconcileStates(current, stampedImport) ?? stampedImport;
+  const secondaryImport: PersistedAppState = {
+    ...sanitizedImport,
+    lastSavedAtMs: Math.max(0, nowMs - 1),
+  };
+  return reconcileStates(primaryCurrent, secondaryImport) ?? primaryCurrent;
 }

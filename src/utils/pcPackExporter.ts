@@ -15,7 +15,7 @@ from typing import Dict, List, Tuple
 import numpy as np
 
 OBS_DIM = 30
-NUM_ACTIONS = 9
+NUM_ACTIONS = 10
 TICKS_PER_DAY = 96
 
 # Action IDs
@@ -28,6 +28,7 @@ PULSE_CHORES = 5
 CHORES = 6
 CLEAN_REST = 7
 CHEAP_DOPAMINE = 8
+DHYANA = 9
 
 ACTION_TO_CAT = {
     SLEEP: "SLEEP",
@@ -39,6 +40,7 @@ ACTION_TO_CAT = {
     PULSE_CHORES: "CHORES",
     CLEAN_REST: "CLEAN_REST",
     CHEAP_DOPAMINE: "CHEAP_DOPAMINE",
+    DHYANA: "PRACTICE",
 }
 
 def clamp(v: float, lo: float, hi: float) -> float:
@@ -117,6 +119,8 @@ class LifeTwinEnv:
         self.pulse_freshness = 1.0
         self.work_today = 0.0
         self.practice_today = 0.0
+        self.dhyana_today = 0.0
+        self.dhyana_breakthrough_ticks = 0
         self.chores_today = 0.0
         self.dopamine_today = 0.0
         self.obligation_debt = 0.0
@@ -158,6 +162,7 @@ class LifeTwinEnv:
         max_awake_hard = 17.0
         in_sleep_block = self.last_action == SLEEP and self.sleep_block > 0.0
         in_meal_block = self.last_action in (CHORES, PULSE_CHORES)
+        in_dhyana_min = self.last_action == DHYANA and self.consec < 2 and self.dhyana_today < 0.5 - 0.001
 
         if in_sleep_block and self.sleep_block < min_sleep_core:
             mask[:] = False
@@ -168,6 +173,10 @@ class LifeTwinEnv:
             mask[CHORES] = True
             if self.cfg.get("enablePulseActions", True):
                 mask[PULSE_CHORES] = True
+            return mask
+        if in_dhyana_min and self.satiety > 18.0 and self.energy > 6.0:
+            mask[:] = False
+            mask[DHYANA] = True
             return mask
         if (not in_sleep_block) and self.satiety <= 18.0:
             mask[:] = False
@@ -205,6 +214,10 @@ class LifeTwinEnv:
             mask[PULSE_WORK] = False
         if self.cns_coma and self.overdraft_today >= 3.5 and self.daily_will <= self.daily_cap * 0.32:
             mask[PRACTICE_DEEP] = False
+        is_sleepy_dhyana = (not in_sleep_block) and (self.energy <= 40.0 or self.hours_awake >= max(10.5, min_awake_for_sleep - 1.5))
+        cont_dhyana = self.last_action == DHYANA and self.dhyana_today < 1.0 - 0.001
+        if self.dhyana_today >= 1.0 - 0.001 or ((not is_sleepy_dhyana) and (not cont_dhyana)):
+            mask[DHYANA] = False
         if not mask.any():
             mask[CLEAN_REST] = True
         return mask
@@ -376,6 +389,8 @@ class LifeTwinEnv:
         self.consec = (self.consec + 1) if not is_switch else 1
         if self.pulse_warmup > 0 and eff_action != PULSE_WORK:
             self.pulse_warmup -= 1
+        if self.dhyana_breakthrough_ticks > 0 and eff_action != DHYANA:
+            self.dhyana_breakthrough_ticks -= 1
         if eff_action not in (PULSE_WORK, PULSE_CHORES):
             self.pulse_freshness = clamp(self.pulse_freshness + self.cfg["pulseHabituationRecover"], 0.15, 1.0)
 
@@ -540,13 +555,23 @@ class LifeTwinEnv:
             self.energy = clamp(self.energy - 0.95, 0.0, 100.0)
             self.dopamine_today += 0.25
             self.resistance = clamp(self.resistance - 4.0, 0.0, 100.0)
-            self.mood = clamp(self.mood - 1.2, 5.0, mood_ceil)
+            self.mood = clamp(self.mood - 1.2, 0.0, mood_ceil)
             self.craving = clamp(self.craving + (self.cfg["firstChipCravingSpike"] * 0.75 if is_switch else 4.5), 0.0, 100.0)
             if not in_break and self.rng.random() < 0.28 * vuln:
                 self.break_type = "MINOR"
                 self.break_ticks = 2 + int(self.rng.random() * 3)
                 self.breaks_today += 1
             reward -= 0.45
+        elif eff_action == DHYANA:
+            self.dhyana_today += 0.25
+            practice_g = 0.25 * 0.35
+            self.practice_today += practice_g
+            self.total_practice += practice_g
+            d_min = clamp(float(self.cfg.get("dailyDhyanaTargetHours", 0.5)), 0.5, 1.0)
+            if self.dhyana_today <= d_min + 0.001:
+                reward += 0.25 * 5.2 + practice_g * 4.0
+            elif self.dhyana_today <= 1.0 + 0.001:
+                reward += 0.25 * 2.4 + practice_g * 3.5
 
         if practice_g > 0.0:
             habit_full = max(100.0, float(self.cfg.get("habitFullHours", 1700.0)))

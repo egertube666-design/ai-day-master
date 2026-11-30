@@ -4,8 +4,11 @@ import {
   computeAutoSelectedSlotsOnEntry,
   computeLiveSlotCursor,
   resolveAutoTargetSlotsOnTick,
+  resolveSmartAutoSlotOnToday,
   shouldTriggerQuarterChime,
 } from './slotTimelineAndChime';
+import { applyBatchSlotsToDay, createEmptyRealDay } from '../sim/realDays';
+import { ActionId } from '../sim/types';
 import { sanitizeLoadedState } from './persistenceVault';
 
 function makeLocalTimeMs(h: number, m: number, s = 0, ms = 0): number {
@@ -42,10 +45,41 @@ test('computeLiveSlotCursor clamps previousCompletedSlot to 0 during 00:00-00:15
   assert.equal(midnight.previousCompletedSlot, 0);
 });
 
-test('computeAutoSelectedSlotsOnEntry selects previous completed 15m slot on Today and empty array on past days', () => {
-  const ts = makeLocalTimeMs(15, 47, 0); // nowSlot = 63 (15:45), previousCompletedSlot = 62 (15:30-15:45)
-  assert.deepEqual(computeAutoSelectedSlotsOnEntry(true, ts), [62]);
-  assert.deepEqual(computeAutoSelectedSlotsOnEntry(false, ts), []);
+test('computeAutoSelectedSlotsOnEntry and resolveSmartAutoSlotOnToday select Прошлый when empty and auto-switch to Сейчас once Прошлый is logged', () => {
+  const ts = makeLocalTimeMs(18, 8, 0); // nowSlot = 72 (18:00), previousCompletedSlot = 71 (17:45-18:00)
+  let day = createEmptyRealDay('2026-11-30', '14:15');
+
+  // 1. Previous slot 71 is unlogged -> selects [71] ("Прошлый · 17:45-18:00")
+  assert.deepEqual(
+    resolveSmartAutoSlotOnToday({ day, wakeTimeHm: '14:15', nowMs: ts }),
+    [71]
+  );
+  assert.deepEqual(computeAutoSelectedSlotsOnEntry(true, ts, day, '14:15'), [71]);
+  assert.deepEqual(computeAutoSelectedSlotsOnEntry(false, ts, day, '14:15'), []);
+
+  // 2. As soon as user logs slot 71 -> automatically switches to [72] ("Сейчас · 18:00")!
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [71],
+    actionId: ActionId.WORK_DEEP,
+    source: 'retroactive',
+    borgMode: 'none',
+  });
+  assert.deepEqual(
+    resolveSmartAutoSlotOnToday({ day, wakeTimeHm: '14:15', nowMs: ts }),
+    [72]
+  );
+  assert.deepEqual(
+    resolveAutoTargetSlotsOnTick({
+      isViewingToday: true,
+      isAutoSingleSlotMode: true,
+      currentSelectedSlots: [71],
+      nowMs: ts,
+      day,
+      wakeTimeHm: '14:15',
+    }),
+    [72]
+  );
 });
 
 test('resolveAutoTargetSlotsOnTick advances selection across 15m boundary only when in auto-single-slot mode', () => {
@@ -104,3 +138,4 @@ test('sanitizeLoadedState soft-migrates soundReminderEnabled to true by default 
   assert.ok(muted);
   assert.equal(muted.soundReminderEnabled, false);
 });
+

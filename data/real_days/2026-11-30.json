@@ -1,8 +1,9 @@
 {
   "dateKey": "2026-11-30",
-  "updatedAt": "2026-11-30T14:40:24.734Z",
+  "updatedAt": "2026-11-30T17:04:15.858Z",
   "wakeTimeHm": "14:26",
   "sleepHoursOverride": 10.78,
+  "workDoneForToday": false,
   "notesLog": [],
   "dayNote": "",
   "slots": [
@@ -542,6 +543,7 @@
     "rawWorkHours": 0,
     "practiceHours": 0,
     "rawPracticeHours": 0,
+    "dhyanaHours": 0,
     "mealChoresHours": 0,
     "mealsCount": 0,
     "cleanRestHours": 0,

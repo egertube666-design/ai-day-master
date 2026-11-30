@@ -37,6 +37,7 @@ import {
 } from './components/ColonyView';
 import { DailyQuestsView } from './components/DailyQuestsView';
 import {
+  buildBackupJsonString,
   DEFAULT_APP_PHYSICS_CONFIG,
   hydrateFromDualStorage,
   loadPersistedState,
@@ -62,6 +63,71 @@ const TABS: { id: PersistedTabId; label: string }[] = [
 ];
 
 const MAX_SIM_HISTORY_DAYS = 10;
+
+class NonDestructiveErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: unknown): { hasError: boolean; message: string } {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : 'Ошибка отображения интерфейса.',
+    };
+  }
+
+  private handleExportSafeBackup = () => {
+    try {
+      const snapshot = loadPersistedState();
+      const jsonStr = buildBackupJsonString(snapshot);
+      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `chronos-twin-backup-${getTodayDateKey()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch {
+      // Ignore export error
+    }
+  };
+
+  render() {
+    if (!this.state.hasError) {
+      return this.props.children;
+    }
+    return (
+      <div className="bg-[#131A26] border border-[#EF4444]/60 rounded-lg p-5 space-y-3 text-sm text-[#E2E8F0]">
+        <div className="font-semibold text-[#F8FAFC]">
+          Произошла ошибка рендера — твои данные в localStorage и IndexedDB полностью сохранены.
+        </div>
+        <div className="text-xs text-[#94A3B8] font-mono">{this.state.message}</div>
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, message: '' })}
+            className="px-3.5 py-1.5 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] cursor-pointer"
+          >
+            Восстановить экран
+          </button>
+          <button
+            type="button"
+            onClick={this.handleExportSafeBackup}
+            className="px-3.5 py-1.5 text-xs font-medium rounded-md bg-[#0B0F17] border border-[#2A3B56] text-[#E2E8F0] hover:border-[#38BDF8] cursor-pointer"
+          >
+            Скачать бэкап (.json)
+          </button>
+        </div>
+      </div>
+    );
+  }
+}
 
 function buildInitialTwinState(cfg: PhysicsConfig, dnaData: CalibratedDNA): SimState {
   const wakeHour = (dnaData.preferredSleepStartHour + dnaData.avgSleepHours) % 24;
@@ -115,13 +181,18 @@ export default function App() {
   const userMutatedBeforeHydrationRef = useRef<boolean>(false);
   const persistedStateRef = useRef<PersistedAppState>(persistedState);
   persistedStateRef.current = persistedState;
+  const lastSavedObjectRef = useRef<PersistedAppState | null>(null);
 
   const updatePersistedState = useCallback(
     (updater: (prev: PersistedAppState) => PersistedAppState) => {
       userMutatedBeforeHydrationRef.current = true;
       setPersistedState((prev) => {
         const next = updater(prev);
-        return next === prev ? prev : next;
+        if (next === prev) return prev;
+        // Write synchronously to localStorage (+ async IndexedDB) on the exact user action so reloads/crashes never lose edits
+        lastSavedObjectRef.current = next;
+        savePersistedState(next);
+        return next;
       });
     },
     []
@@ -172,6 +243,7 @@ export default function App() {
   const [workerError, setWorkerError] = useState<string | null>(null);
   const [bootstrapExperiments, setBootstrapExperiments] = useState<ExperimentsSummaryResponse | null>(null);
   const [bootstrapRealDays, setBootstrapRealDays] = useState<RealDaysSummaryResponse | null>(null);
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
 
   // Rule 2: Asynchronous reconciliation with IndexedDB mirror on startup
   useEffect(() => {
@@ -199,16 +271,34 @@ export default function App() {
     };
   }, []);
 
-  // Rule 2 & Rule 3: Write to Dual-Storage ONLY after hydration completes (or after an explicit user action)
+  // Rule 2 & Rule 3: Write to Dual-Storage ONLY after hydration completes (or after an explicit user action),
+  // skipping if updatePersistedState already wrote this exact state reference synchronously.
   useEffect(() => {
     if (!isDualHydrated && !userMutatedBeforeHydrationRef.current) return;
+    if (lastSavedObjectRef.current === persistedState) return;
+    lastSavedObjectRef.current = persistedState;
     savePersistedState(persistedState);
   }, [persistedState, isDualHydrated]);
 
+  // Flush Dual-Storage cleanly on tab hide / page unload if hydrated or mutated
+  useEffect(() => {
+    const flushOnHide = () => {
+      if (!isDualHydrated && !userMutatedBeforeHydrationRef.current) return;
+      const cur = persistedStateRef.current;
+      if (lastSavedObjectRef.current === cur) return;
+      lastSavedObjectRef.current = cur;
+      savePersistedState(cur);
+    };
+    window.addEventListener('pagehide', flushOnHide);
+    return () => window.removeEventListener('pagehide', flushOnHide);
+  }, [isDualHydrated]);
+
+  const todayDateKey = getTodayDateKey(new Date(liveNowMs));
+
   const selectedRealDay: RealDayRecord = useMemo(() => {
-    const dk = persistedState.selectedDateKey || getTodayDateKey();
+    const dk = persistedState.selectedDateKey || todayDateKey;
     return persistedState.historyByDate[dk] ?? createEmptyRealDay(dk, persistedState.wakeTimeHm);
-  }, [persistedState.historyByDate, persistedState.selectedDateKey, persistedState.wakeTimeHm]);
+  }, [persistedState.historyByDate, persistedState.selectedDateKey, persistedState.wakeTimeHm, todayDateKey]);
 
   const handleUpdateSharedRealDay = useCallback(
     (day: RealDayRecord, opts?: { overwrite?: boolean }) => {
@@ -300,26 +390,30 @@ export default function App() {
     };
   }, []);
 
-  // Automatic Server Project-File Healing:
-  // Once Dual-Storage hydration finishes, if localStorage/IndexedDB holds any days, slots, or notes missing on disk
-  // (e.g. after a dev-server or Cloud Run container restart), push them back into `data/real_days/*.json` automatically!
-  const didAutoServerHealRef = useRef<boolean>(false);
+  // Continuous Automatic Server Project-File Healing:
+  // Whenever Dual-Storage is hydrated and `/api/bootstrap` reports missing/older days, slots, or notes on disk
+  // (including if the dev-server or Cloud Run container restarted mid-session while the tab remained open!),
+  // push Dual-Storage back into `data/real_days/*.json` automatically without a one-shot lock!
+  const isSyncingToServerRef = useRef<boolean>(false);
   useEffect(() => {
-    if (!isDualHydrated || !bootstrapRealDays || didAutoServerHealRef.current) return;
+    if (!isDualHydrated || !bootstrapRealDays || isSyncingToServerRef.current) return;
     const current = persistedStateRef.current;
     if (!needsDualStateToServerSync(current, bootstrapRealDays, bootstrapExperiments)) {
-      didAutoServerHealRef.current = true;
       return;
     }
-    didAutoServerHealRef.current = true;
-    void syncDualStateToServer(current).then((synced) => {
-      if (!synced) return;
-      setBootstrapExperiments(synced.experiments);
-      setBootstrapRealDays(synced.realDays);
-      setPersistedState((prev) =>
-        reconcileStateWithServerBootstrap(prev, synced.realDays, synced.experiments)
-      );
-    });
+    isSyncingToServerRef.current = true;
+    void syncDualStateToServer(current)
+      .then((synced) => {
+        if (!synced) return;
+        setBootstrapExperiments(synced.experiments);
+        setBootstrapRealDays(synced.realDays);
+        setPersistedState((prev) =>
+          reconcileStateWithServerBootstrap(prev, synced.realDays, synced.experiments)
+        );
+      })
+      .finally(() => {
+        isSyncingToServerRef.current = false;
+      });
   }, [isDualHydrated, bootstrapRealDays, bootstrapExperiments]);
 
   // Global 15-Minute Sound Notification & Unlogged Previous-Slot Title Reminder
@@ -358,6 +452,7 @@ export default function App() {
     window.addEventListener('keydown', handleGestureUnlock, { passive: true });
 
     const evaluateHeartbeat = (nowMs: number) => {
+      setLiveNowMs(nowMs);
       const cursor = computeLiveSlotCursor(nowMs);
       const st = persistedStateRef.current;
 
@@ -416,7 +511,7 @@ export default function App() {
       chimeWorker = null;
     }
 
-    const fallbackIntervalId = window.setInterval(() => evaluateHeartbeat(Date.now()), 5000);
+    const fallbackIntervalId = window.setInterval(() => evaluateHeartbeat(Date.now()), 1000);
     const onVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         evaluateHeartbeat(Date.now());
@@ -586,6 +681,7 @@ export default function App() {
         config: configOverride ?? config,
         dna,
         seed: Math.floor(Math.random() * 100000),
+        realDays: Object.values(persistedStateRef.current.historyByDate),
       };
       worker.postMessage(startMsg);
     },
@@ -665,6 +761,7 @@ export default function App() {
         d.stats.loggedSlots > 0 ||
         (d.notesLog?.length ?? 0) > 0 ||
         Boolean(d.wakeTimeHm) ||
+        Boolean(d.workDoneForToday) ||
         (d.sleepHoursOverride !== null && d.sleepHoursOverride !== undefined);
       if (!hasData && !byDate.has(d.dateKey)) continue;
       byDate.set(d.dateKey, {
@@ -672,6 +769,7 @@ export default function App() {
         updatedAt: d.updatedAt,
         wakeTimeHm: d.wakeTimeHm,
         sleepHoursOverride: d.sleepHoursOverride ?? null,
+        workDoneForToday: Boolean(d.workDoneForToday),
         dayNote: d.dayNote,
         notesCount: (d.notesLog ?? []).length,
         stats: d.stats,
@@ -690,8 +788,6 @@ export default function App() {
       computeRollingHistoryFromRealDays([], dna.avgSleepHours)
     );
   }, [persistedState.historyByDate, bootstrapRealDays?.rollingHistory, dna.avgSleepHours]);
-
-  const todayDateKey = bootstrapRealDays?.todayDateKey ?? getTodayDateKey();
 
   return (
     <div className="min-h-screen bg-[#0B0F17] text-[#E2E8F0] flex flex-col">
@@ -765,69 +861,73 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'colony' && (
-          <ColonyView
-            colonyMode={colonyMode}
-            onChangeColonyMode={setColonyMode}
-            state={simState}
-            simHistoryDays={simHistoryDays}
-            config={config}
-            dna={dna}
-            isPlaying={isPlaying}
-            speed={speed}
-            selectedBrain={selectedBrain}
-            hasCustomModel={customModel !== null}
-            activeModelName={activeColonyBrainLabel}
-            onTogglePlay={() => setIsPlaying((p) => !p)}
-            onPausePlay={() => setIsPlaying(false)}
-            onChangeSpeed={setSpeed}
-            onStepOnce={() => advanceTicks(1)}
-            onResetSim={handleResetSim}
-            onSelectBrain={handleSelectBrain}
-            onUpdateConfig={handleUpdateConfig}
-            onUploadCsv={handleUploadCsv}
-            todayDateKey={todayDateKey}
-            realDayRecord={selectedRealDay}
-            realDaysList={combinedRealDaysList}
-            rollingHistory={rollingHistory}
-            onSelectRealDate={handleSelectRealDate}
-            onOpenQuestsTab={() => setActiveTab('quests')}
-          />
-        )}
+        <NonDestructiveErrorBoundary>
+          {activeTab === 'colony' && (
+            <ColonyView
+              colonyMode={colonyMode}
+              onChangeColonyMode={setColonyMode}
+              state={simState}
+              simHistoryDays={simHistoryDays}
+              config={config}
+              dna={dna}
+              isPlaying={isPlaying}
+              speed={speed}
+              selectedBrain={selectedBrain}
+              hasCustomModel={customModel !== null}
+              activeModelName={activeColonyBrainLabel}
+              onTogglePlay={() => setIsPlaying((p) => !p)}
+              onPausePlay={() => setIsPlaying(false)}
+              onChangeSpeed={setSpeed}
+              onStepOnce={() => advanceTicks(1)}
+              onResetSim={handleResetSim}
+              onSelectBrain={handleSelectBrain}
+              onUpdateConfig={handleUpdateConfig}
+              onUploadCsv={handleUploadCsv}
+              todayDateKey={todayDateKey}
+              liveNowMs={liveNowMs}
+              realDayRecord={selectedRealDay}
+              realDaysList={combinedRealDaysList}
+              rollingHistory={rollingHistory}
+              onSelectRealDate={handleSelectRealDate}
+              onOpenQuestsTab={() => setActiveTab('quests')}
+            />
+          )}
 
-        {activeTab === 'quests' && (
-          <DailyQuestsView
-            activeModel={activeNeuralModel}
-            config={config}
-            dna={dna}
-            persistedState={persistedState}
-            onUpdatePersistedState={updatePersistedState}
-            isTraining={isTraining}
-            trainProgress={trainProgress}
-            initialExperiments={bootstrapExperiments}
-            initialRealDays={bootstrapRealDays}
-            sharedRealDay={selectedRealDay}
-            onChangeSharedRealDay={handleUpdateSharedRealDay}
-            onSelectSharedRealDate={handleSelectRealDate}
-            onOpenColonyRealMode={() => {
-              setColonyMode('real');
-              setActiveTab('colony');
-            }}
-            onSyncBootstrap={(exp, rd) => {
-              if (exp) setBootstrapExperiments(exp);
-              if (rd) setBootstrapRealDays(rd);
-              if (exp || rd) {
-                setPersistedState((prev) => reconcileStateWithServerBootstrap(prev, rd, exp));
-              }
-            }}
-            onApplyCalibratedPhysics={handleUpdateConfig}
-            onRetrainWithCalibratedPhysics={(patch) => {
-              const nextConfig = { ...config, ...patch };
-              handleUpdateConfig(patch);
-              handleStartTraining('warm_start', 60, nextConfig);
-            }}
-          />
-        )}
+          {activeTab === 'quests' && (
+            <DailyQuestsView
+              activeModel={activeNeuralModel}
+              config={config}
+              dna={dna}
+              persistedState={persistedState}
+              onUpdatePersistedState={updatePersistedState}
+              liveNowMs={liveNowMs}
+              isTraining={isTraining}
+              trainProgress={trainProgress}
+              initialExperiments={bootstrapExperiments}
+              initialRealDays={bootstrapRealDays}
+              sharedRealDay={selectedRealDay}
+              onChangeSharedRealDay={handleUpdateSharedRealDay}
+              onSelectSharedRealDate={handleSelectRealDate}
+              onOpenColonyRealMode={() => {
+                setColonyMode('real');
+                setActiveTab('colony');
+              }}
+              onSyncBootstrap={(exp, rd) => {
+                if (exp) setBootstrapExperiments(exp);
+                if (rd) setBootstrapRealDays(rd);
+                if (exp || rd) {
+                  setPersistedState((prev) => reconcileStateWithServerBootstrap(prev, rd, exp));
+                }
+              }}
+              onApplyCalibratedPhysics={handleUpdateConfig}
+              onRetrainWithCalibratedPhysics={(patch) => {
+                const nextConfig = { ...config, ...patch };
+                handleUpdateConfig(patch);
+                handleStartTraining('warm_start', 60, nextConfig);
+              }}
+            />
+          )}
+        </NonDestructiveErrorBoundary>
       </main>
     </div>
   );

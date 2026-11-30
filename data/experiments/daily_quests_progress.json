@@ -1,11 +1,11 @@
 {
-  "updatedAt": "2026-11-30T15:04:16.447Z",
+  "updatedAt": "2026-11-30T17:04:09.894Z",
   "todayDateKey": "2026-11-30",
   "completedQuestIdsToday": [],
-  "checkinsTodayCount": 0,
-  "calibratedHoursToday": 0,
+  "checkinsTodayCount": 1,
+  "calibratedHoursToday": 0.25,
   "dailyTargetHours": 5,
   "dailyTargetCheckins": 20,
-  "totalXpToday": 0,
-  "totalSessions": 0
+  "totalXpToday": 10,
+  "totalSessions": 1
 }

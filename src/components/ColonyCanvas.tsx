@@ -174,6 +174,7 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({
       const activeMeta = ACTION_META[s.lastAction] ?? ACTION_META[ActionId.CLEAN_REST];
       const activeStation = activeMeta.station;
       const isPulseActive = s.lastAction === ActionId.PULSE_WORK || s.lastAction === ActionId.PULSE_CHORES;
+      const isDhyanaActive = s.lastAction === ActionId.DHYANA;
       const isMentalBreak = s.breakType !== 'NONE';
 
       // 2. Draw all 7 stations
@@ -183,10 +184,11 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({
         const sw = st.w * width;
         const sh = st.h * height;
         const isActive = st.id === activeStation;
+        const stationAccent = isActive && isDhyanaActive ? '#D946EF' : st.accent;
 
         // Room floor plate
         ctx.fillStyle = isActive ? 'rgba(24, 34, 52, 0.95)' : 'rgba(17, 24, 38, 0.85)';
-        ctx.strokeStyle = isActive ? st.accent : 'rgba(51, 65, 85, 0.65)';
+        ctx.strokeStyle = isActive ? stationAccent : 'rgba(51, 65, 85, 0.65)';
         ctx.lineWidth = isActive ? 1.75 : 1;
 
         ctx.beginPath();
@@ -204,7 +206,7 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({
             sy + sh * 0.5,
             Math.max(sw, sh) * 0.72
           );
-          grad.addColorStop(0, `${st.accent}24`);
+          grad.addColorStop(0, `${stationAccent}24`);
           grad.addColorStop(1, 'rgba(0,0,0,0)');
           ctx.fillStyle = grad;
           ctx.fillRect(sx, sy, sw, sh);
@@ -234,14 +236,14 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({
           ctx.arc(cx, cy + 12, 10, 0, Math.PI * 2);
           ctx.fill();
         } else if (st.id === 'practice_mat') {
-          ctx.fillStyle = '#16283B';
-          ctx.strokeStyle = '#38BDF866';
+          ctx.fillStyle = isDhyanaActive ? '#261738' : '#16283B';
+          ctx.strokeStyle = isDhyanaActive ? '#D946EF88' : '#38BDF866';
           ctx.lineWidth = 1.2;
           ctx.beginPath();
           ctx.roundRect(cx - 26, cy - 16, 52, 32, 8);
           ctx.fill();
           ctx.stroke();
-          ctx.fillStyle = '#0EA5E955';
+          ctx.fillStyle = isDhyanaActive ? '#D946EF55' : '#0EA5E955';
           ctx.beginPath();
           ctx.arc(cx, cy, 10, 0, Math.PI * 2);
           ctx.fill();
@@ -294,7 +296,7 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({
       const px = pawnX * width;
       const py = pawnY * height + Math.sin(nowMs * 0.005) * 1.5;
 
-      // 4. 10s/20s Pulse Expanding Cerulean Ring Aura
+      // 4. 10s/20s Pulse Expanding Cerulean Ring Aura or Dhyana Lotus Ring Aura
       if (isPulseActive) {
         const phase = (nowMs % 1800) / 1800;
         const radius = 14 + phase * 32;
@@ -309,6 +311,16 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.arc(px, py, 14 + phase2 * 32, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (isDhyanaActive) {
+        const phase = (nowMs % 2800) / 2800;
+        const breakthrough = (s.dhyanaBreakthroughTicks ?? 0) > 0;
+        ctx.strokeStyle = breakthrough
+          ? `rgba(240, 171, 252, ${(1 - phase) * 0.9})`
+          : `rgba(217, 70, 239, ${(1 - phase) * 0.72})`;
+        ctx.lineWidth = breakthrough ? 2.4 : 1.7;
+        ctx.beginPath();
+        ctx.arc(px, py, 13 + phase * 26, 0, Math.PI * 2);
         ctx.stroke();
       }
 

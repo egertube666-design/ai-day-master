@@ -1,5 +1,6 @@
 import { CalibratedDNA, PhysicsConfig, SerializedModel, TrainingTelemetryPoint } from '../sim/types';
 import { createRng } from '../sim/lifeEnv';
+import { extractPersonalReplaySamplesFromRealDays, RealDayRecord } from '../sim/realDays';
 import { DEFAULT_PPO_PARAMS, MaskablePPOAgent, PPOHyperParams } from './ppo';
 
 export type WorkerInboundMessage =
@@ -10,6 +11,7 @@ export type WorkerInboundMessage =
       totalUpdates: number;
       config: PhysicsConfig;
       dna: CalibratedDNA;
+      realDays?: RealDayRecord[];
       params?: Partial<PPOHyperParams>;
       seed?: number;
     }
@@ -67,6 +69,11 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
         ...(msg.params ?? {}),
       };
 
+      const personalReplaySamples =
+        msg.realDays && msg.realDays.length > 0
+          ? extractPersonalReplaySamplesFromRealDays(msg.realDays, msg.config, msg.dna)
+          : [];
+
       const history: TrainingTelemetryPoint[] = [];
       const recentScores: number[] = [];
       let completed = 0;
@@ -107,6 +114,9 @@ self.onmessage = (event: MessageEvent<WorkerInboundMessage>) => {
           };
 
           const point = agent.trainOneUpdate(msg.config, msg.dna, rng, stepParams);
+          if (personalReplaySamples.length >= 2 && completed % 4 === 0) {
+            agent.trainOnPersonalReplay(personalReplaySamples, rng, stepParams.learningRate * 0.45);
+          }
           history.push(point);
           completed++;
 

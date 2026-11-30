@@ -148,6 +148,21 @@ async function readRealDayOrEmpty(dateKey: string): Promise<RealDayRecord> {
   return createEmptyRealDay(dateKey);
 }
 
+async function readAndHealRealDay(
+  dateKey: string,
+  rawClientSnapshot: unknown
+): Promise<RealDayRecord> {
+  const diskDay = await readRealDayOrEmpty(dateKey);
+  if (!rawClientSnapshot || typeof rawClientSnapshot !== 'object') {
+    return diskDay;
+  }
+  const sanitizedClient = sanitizeRealDayRecord(rawClientSnapshot);
+  if (!sanitizedClient || sanitizedClient.dateKey !== dateKey) {
+    return diskDay;
+  }
+  return mergeRealDayRecords(diskDay, sanitizedClient);
+}
+
 async function readAllRealDays(): Promise<RealDayRecord[]> {
   await ensureStorageDirs();
   const entries = await fs.readdir(REAL_DAYS_DIR);
@@ -170,6 +185,7 @@ function buildIndexRow(d: RealDayRecord): RealDayIndexRow {
     updatedAt: d.updatedAt,
     wakeTimeHm: d.wakeTimeHm,
     sleepHoursOverride: d.sleepHoursOverride ?? null,
+    workDoneForToday: Boolean(d.workDoneForToday),
     dayNote: d.dayNote,
     notesCount,
     stats: d.stats,
@@ -308,6 +324,7 @@ async function buildRealDaysSummaryPayload(): Promise<RealDaysSummaryResponse> {
     gitTracked: true,
     todayDateKey,
     todayRecord,
+    allDays,
     days: indexRows,
     rollingHistory: computeRollingHistoryFromRealDays(allDays),
   };
@@ -462,7 +479,7 @@ async function startServer() {
         ? Number(rawBody.sleepHoursOverride.toFixed(2))
         : undefined;
 
-      const existingDay = await readRealDayOrEmpty(targetDateKey);
+      const existingDay = await readAndHealRealDay(targetDateKey, rawBody.clientDaySnapshot);
       const updatedDay = applyBatchSlotsToDay(
         existingDay,
         {
@@ -525,6 +542,7 @@ async function startServer() {
         savedTo: 'data/experiments/checkins.jsonl',
         realDayFile: `data/real_days/${targetDateKey}.json`,
         realDay: updatedDay,
+        allDays,
         days: indexRows,
         rollingHistory: computeRollingHistoryFromRealDays(allDays),
       });
@@ -615,12 +633,14 @@ async function startServer() {
     }
 
     try {
-      const existing = await readRealDayOrEmpty(check.data.dateKey);
+      const rawBody = (req.body ?? {}) as Record<string, unknown>;
+      const existing = await readAndHealRealDay(check.data.dateKey, rawBody.clientDaySnapshot);
       const updated = applyBatchSlotsToDay(existing, check.data);
       const { savedFile, allDays, indexRows } = await saveRealDayAndRebuildIndex(updated);
       res.status(201).json({
         day: updated,
         savedFile,
+        allDays,
         days: indexRows,
         rollingHistory: computeRollingHistoryFromRealDays(allDays),
       });
@@ -666,9 +686,11 @@ async function startServer() {
     }
 
     const dayNote = typeof body.dayNote === 'string' ? body.dayNote.trim().slice(0, 500) : undefined;
+    const workDoneForToday =
+      typeof body.workDoneForToday === 'boolean' ? body.workDoneForToday : undefined;
 
     try {
-      const existing = await readRealDayOrEmpty(dateKey);
+      const existing = await readAndHealRealDay(dateKey, body.clientDaySnapshot);
       const nowIso = new Date().toISOString();
       let updated: RealDayRecord = {
         ...existing,
@@ -676,6 +698,8 @@ async function startServer() {
         wakeTimeHm: wakeTimeHm !== undefined ? wakeTimeHm : existing.wakeTimeHm,
         sleepHoursOverride:
           sleepHoursOverride !== undefined ? sleepHoursOverride : (existing.sleepHoursOverride ?? null),
+        workDoneForToday:
+          workDoneForToday !== undefined ? workDoneForToday : Boolean(existing.workDoneForToday),
       };
       if (dayNote && dayNote.length > 0) {
         const now = new Date();
@@ -690,6 +714,7 @@ async function startServer() {
       res.json({
         day: updated,
         savedFile,
+        allDays,
         days: indexRows,
         rollingHistory: computeRollingHistoryFromRealDays(allDays),
       });
@@ -731,7 +756,7 @@ async function startServer() {
         : null;
 
     try {
-      const existing = await readRealDayOrEmpty(dateKey);
+      const existing = await readAndHealRealDay(dateKey, body.clientDaySnapshot);
       const { day: updated, entry } = appendDayNoteToRecord(existing, {
         text: rawText,
         timeHm: isValidHm24(normHm) ? normHm : slotIndexToHm(0),
@@ -745,6 +770,7 @@ async function startServer() {
         entry,
         savedFile,
         notesJournalFile: 'data/real_days/notes_journal.jsonl',
+        allDays,
         days: indexRows,
         rollingHistory: computeRollingHistoryFromRealDays(allDays),
       });
@@ -766,12 +792,14 @@ async function startServer() {
       return;
     }
     try {
-      const existing = await readRealDayOrEmpty(dateKey);
+      const rawBody = (req.body ?? {}) as Record<string, unknown>;
+      const existing = await readAndHealRealDay(dateKey, rawBody.clientDaySnapshot);
       const updated = removeDayNoteFromRecord(existing, noteId.trim());
       const { savedFile, allDays, indexRows } = await saveRealDayAndRebuildIndex(updated);
       res.json({
         day: updated,
         savedFile,
+        allDays,
         days: indexRows,
         rollingHistory: computeRollingHistoryFromRealDays(allDays),
       });
@@ -801,12 +829,13 @@ async function startServer() {
     }
 
     try {
-      const existing = await readRealDayOrEmpty(dateKey);
+      const existing = await readAndHealRealDay(dateKey, body.clientDaySnapshot);
       const updated = clearSlotsOnDay(existing, validIndices);
       const { savedFile, allDays, indexRows } = await saveRealDayAndRebuildIndex(updated);
       res.json({
         day: updated,
         savedFile,
+        allDays,
         days: indexRows,
         rollingHistory: computeRollingHistoryFromRealDays(allDays),
       });
@@ -842,6 +871,7 @@ async function startServer() {
           (incoming.notesLog?.length ?? 0) > 0 ||
           Boolean(incoming.dayNote) ||
           Boolean(incoming.wakeTimeHm) ||
+          Boolean(incoming.workDoneForToday) ||
           (incoming.sleepHoursOverride !== null && incoming.sleepHoursOverride !== undefined);
         if (!hasMeaningfulData) continue;
 

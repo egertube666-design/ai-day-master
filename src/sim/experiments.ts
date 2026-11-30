@@ -82,8 +82,76 @@ export function describeAnchor(value: number, anchors: readonly BorgAnchor[]): s
   return best.labelRu;
 }
 
+export function roundBorg(val: number): number {
+  if (!Number.isFinite(val)) return 5;
+  return Math.max(0, Math.min(10, Math.round(val * 20) / 20));
+}
+
 export function borgToPct(val: number): number {
-  return Math.round(Math.max(0, Math.min(10, val)) * 10);
+  return Math.round(Math.max(0, Math.min(10, val)) * 100) / 10;
+}
+
+export interface BorgBlockSpec {
+  index: 0 | 1 | 2 | 3;
+  minBorg: number;
+  maxBorg: number;
+  centerBorg: number;
+  rangePctLabel: string;
+  titleRu: string;
+  hintRu: string;
+}
+
+export const ENERGY_FOUR_BLOCKS: readonly BorgBlockSpec[] = [
+  { index: 0, minBorg: 0, maxBorg: 2.5, centerBorg: 1.25, rangePctLabel: '0–25%', titleRu: 'Сильно устал', hintRu: 'Сонный / туман' },
+  { index: 1, minBorg: 2.5, maxBorg: 5.0, centerBorg: 3.75, rangePctLabel: '25–50%', titleRu: 'Немного устал', hintRu: 'Ниже нормы' },
+  { index: 2, minBorg: 5.0, maxBorg: 7.5, centerBorg: 6.25, rangePctLabel: '50–75%', titleRu: 'Устал, но бодр', hintRu: 'Рабочая голова' },
+  { index: 3, minBorg: 7.5, maxBorg: 10.0, centerBorg: 8.75, rangePctLabel: '75–100%', titleRu: 'Очень бодр', hintRu: 'Свежий / пик' },
+];
+
+export const DAILY_WILL_FOUR_BLOCKS: readonly BorgBlockSpec[] = [
+  { index: 0, minBorg: 0, maxBorg: 2.5, centerBorg: 1.25, rangePctLabel: '0–25%', titleRu: 'Почти пусто', hintRu: 'На донышке' },
+  { index: 1, minBorg: 2.5, maxBorg: 5.0, centerBorg: 3.75, rangePctLabel: '25–50%', titleRu: 'Мало воли', hintRu: 'Половина и ниже' },
+  { index: 2, minBorg: 5.0, maxBorg: 7.5, centerBorg: 6.25, rangePctLabel: '50–75%', titleRu: 'Рабочий запас', hintRu: 'Плотный ресурс' },
+  { index: 3, minBorg: 7.5, maxBorg: 10.0, centerBorg: 8.75, rangePctLabel: '75–100%', titleRu: 'Полный бак', hintRu: 'Максимум воли' },
+];
+
+export const BURN_FOUR_BLOCKS: readonly BorgBlockSpec[] = [
+  { index: 0, minBorg: 0, maxBorg: 2.5, centerBorg: 1.25, rangePctLabel: '0–25%', titleRu: 'Легко / в кайф', hintRu: 'Без трения' },
+  { index: 1, minBorg: 2.5, maxBorg: 5.0, centerBorg: 3.75, rangePctLabel: '25–50%', titleRu: 'Умеренное трение', hintRu: 'Обычное усилие' },
+  { index: 2, minBorg: 5.0, maxBorg: 7.5, centerBorg: 6.25, rangePctLabel: '50–75%', titleRu: 'Заметно жжёт', hintRu: 'Тянет отвлечься' },
+  { index: 3, minBorg: 7.5, maxBorg: 10.0, centerBorg: 8.75, rangePctLabel: '75–100%', titleRu: 'Сильный ожог', hintRu: 'Порог стопа / срыва' },
+];
+
+export const MOOD_FOUR_BLOCKS: readonly BorgBlockSpec[] = [
+  { index: 0, minBorg: 0, maxBorg: 2.5, centerBorg: 1.25, rangePctLabel: '0–25%', titleRu: 'Злость / грусть', hintRu: 'Тяжёлый эмоциональный спад' },
+  { index: 1, minBorg: 2.5, maxBorg: 5.0, centerBorg: 3.75, rangePctLabel: '25–50%', titleRu: 'Грустно-ровно', hintRu: 'Привычная база' },
+  { index: 2, minBorg: 5.0, maxBorg: 7.5, centerBorg: 6.25, rangePctLabel: '50–75%', titleRu: 'Спокойно / норм', hintRu: 'Ровный интерес' },
+  { index: 3, minBorg: 7.5, maxBorg: 10.0, centerBorg: 8.75, rangePctLabel: '75–100%', titleRu: 'Подъём / поток', hintRu: 'Радость / прорыв' },
+];
+
+export function getBorgBlockIndex(value: number): 0 | 1 | 2 | 3 {
+  const clamped = Math.max(0, Math.min(10, Number.isFinite(value) ? value : 5));
+  if (clamped < 2.5) return 0;
+  if (clamped < 5.0) return 1;
+  if (clamped < 7.5) return 2;
+  return 3;
+}
+
+export function getBorgBlockCenter(blockIndex: 0 | 1 | 2 | 3): number {
+  return Number((blockIndex * 2.5 + 1.25).toFixed(2));
+}
+
+export function hasBorgPrecisionPin(value: number): boolean {
+  const idx = getBorgBlockIndex(value);
+  return Math.abs(value - getBorgBlockCenter(idx)) > 0.01;
+}
+
+export function computeBorgFromBlockFraction(blockIndex: 0 | 1 | 2 | 3, relX01: number): number {
+  const clampedRel = Math.max(0, Math.min(1, Number.isFinite(relX01) ? relX01 : 0.5));
+  const raw = roundBorg(blockIndex * 2.5 + clampedRel * 2.5);
+  const lo = blockIndex * 2.5;
+  const hi = blockIndex === 3 ? 10.0 : Number(((blockIndex + 1) * 2.5 - 0.05).toFixed(2));
+  return Math.max(lo, Math.min(hi, raw));
 }
 
 export type QuestCategory = 'stress_test' | 'baseline_control' | 'detox_probe' | 'ai_copilot' | 'coma_recovery';
@@ -408,6 +476,26 @@ export const DAILY_CALIBRATION_QUESTS: readonly DailyCalibrationQuest[] = [
     ],
     calibratesWhatRu: 'Сила эффекта «первой чипсины» и тяжесть отката после YouTube',
   },
+  {
+    id: 'quest_dhyana_daily',
+    code: 'D-06',
+    titleRu: 'Дхьяна перед сном (30–60 мин)',
+    subtitleRu: '0.5–1.0 ч · 2–4 слота · Только когда клонит в сон, нейтрально без откатов',
+    roleBadgeRu: 'ПЕРЕД СНОМ 30–60М',
+    isSituationalFallback: false,
+    category: 'coma_recovery',
+    durationHours: 0.5,
+    targetCheckins: 2,
+    xpReward: 130,
+    safeInComa: true,
+    defaultActionId: ActionId.DHYANA,
+    protocolStepsRu: [
+      'Делай дхьяну только когда уже клонит в сон (на обычном дневном бодрствовании делать не нужно).',
+      'Минимум 30 минут (2 слота), максимум 1 час (4 слота) в сутки.',
+      'Состояние остаётся полностью нейтральным — таким же, с каким зашёл в сессию, без негативных последствий.',
+    ],
+    calibratesWhatRu: 'Вечернее предсонное окно дхьяны (30–60 мин перед сном)',
+  },
 ];
 
 export interface ExperimentCheckin {
@@ -466,10 +554,22 @@ export function isValidSafeId(id: unknown): id is string {
 }
 
 export function isValidBorgScore(v: unknown): v is number {
-  if (typeof v !== 'number' || !Number.isFinite(v)) return false;
-  if (v < 0 || v > 10) return false;
-  // Enforce 0.5-step increments (tolerant of float precision)
-  return Math.abs(v * 2 - Math.round(v * 2)) < 1e-6;
+  return (
+    typeof v === 'number' &&
+    Number.isFinite(v) &&
+    v >= 0 &&
+    v <= 10 &&
+    Math.abs(v * 20 - Math.round(v * 20)) < 1e-6
+  );
+}
+
+/**
+ * Rule 4 soft storage sanitizer: accepts any finite number in [0, 10] from disk/JSON backups
+ * and snaps it cleanly onto the 0.05-step Borg grid instead of dropping user data.
+ */
+export function coerceSoftBorgScore(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 10) return null;
+  return roundBorg(v);
 }
 
 export function getTodayDateKey(now: Date = new Date()): string {
@@ -543,14 +643,14 @@ export function validateCheckinPayload(
       ? Math.round(obj.elapsedMinutes)
       : 0;
 
-  if (!isValidBorgScore(obj.energyBorg)) return { ok: false, error: 'energyBorg должен быть от 0 до 10 с шагом 0.5.' };
-  if (!isValidBorgScore(obj.dailyWillBorg)) return { ok: false, error: 'dailyWillBorg должен быть от 0 до 10 с шагом 0.5.' };
-  if (!isValidBorgScore(obj.moodBorg)) return { ok: false, error: 'moodBorg должен быть от 0 до 10 с шагом 0.5.' };
-  if (!isValidBorgScore(obj.resistanceBorg)) return { ok: false, error: 'resistanceBorg должен быть от 0 до 10 с шагом 0.5.' };
-  if (!isValidBorgScore(obj.cravingBorg)) return { ok: false, error: 'cravingBorg должен быть от 0 до 10 с шагом 0.5.' };
+  if (!isValidBorgScore(obj.energyBorg)) return { ok: false, error: 'energyBorg должен быть от 0 до 10 (шаг 0.05).' };
+  if (!isValidBorgScore(obj.dailyWillBorg)) return { ok: false, error: 'dailyWillBorg должен быть от 0 до 10 (шаг 0.05).' };
+  if (!isValidBorgScore(obj.moodBorg)) return { ok: false, error: 'moodBorg должен быть от 0 до 10 (шаг 0.05).' };
+  if (!isValidBorgScore(obj.resistanceBorg)) return { ok: false, error: 'resistanceBorg должен быть от 0 до 10 (шаг 0.05).' };
+  if (!isValidBorgScore(obj.cravingBorg)) return { ok: false, error: 'cravingBorg должен быть от 0 до 10 (шаг 0.05).' };
   const burnIntensityBorg = obj.burnIntensityBorg === undefined ? 0 : obj.burnIntensityBorg;
   if (!isValidBorgScore(burnIntensityBorg)) {
-    return { ok: false, error: 'burnIntensityBorg должен быть от 0 до 10 с шагом 0.5.' };
+    return { ok: false, error: 'burnIntensityBorg должен быть от 0 до 10 (шаг 0.05).' };
   }
   const workDoneTodayHours =
     typeof obj.workDoneTodayHours === 'number' && Number.isFinite(obj.workDoneTodayHours) && obj.workDoneTodayHours >= 0 && obj.workDoneTodayHours <= 16
@@ -565,7 +665,7 @@ export function validateCheckinPayload(
   let macroWillBorg: number | null = null;
   if (macroWillKnown) {
     if (!isValidBorgScore(obj.macroWillBorg)) {
-      return { ok: false, error: 'macroWillBorg должен быть от 0 до 10 с шагом 0.5.' };
+      return { ok: false, error: 'macroWillBorg должен быть от 0 до 10 (шаг 0.05).' };
     }
     macroWillBorg = obj.macroWillBorg;
   }

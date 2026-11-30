@@ -655,6 +655,89 @@ test('1,700-hour practice habit curve & continuous 3.0x ease factor: fractional 
   );
 });
 
+test('Message 34 Neutral Pre-Sleep Dhyana (ActionId.DHYANA) & extraActionMask early work finish', () => {
+  const dna = calibrateFromSttCsv('');
+  const cfg = DEFAULT_PHYSICS_CONFIG;
 
+  // 1. Blocked during normal daytime wakefulness (hoursAwake = 4.0h, energy = 75%)
+  const daytimeState = {
+    ...createInitialState(cfg, { initialMacroWill: 80, initialHoursAwake: 4.0, startHour: 17 }),
+    energy: 75,
+    satiety: 70,
+    lastAction: ActionId.CLEAN_REST,
+  };
+  assert.equal(
+    getActionMask(daytimeState, cfg, dna)[ActionId.DHYANA],
+    false,
+    'Dhyana must NOT be offered during alert daytime wakefulness'
+  );
+  assert.equal(
+    getActionMask(
+      { ...daytimeState, lastAction: ActionId.DHYANA, consecutiveSameAction: 0 },
+      cfg,
+      dna
+    )[ActionId.DHYANA],
+    false,
+    'Draft lastAction = DHYANA with consecutiveSameAction = 0 must NOT trigger 30m inertia during daytime'
+  );
 
+  // 2. Unlocked when sleepy / pre-sleep (hoursAwake = 13.5h OR energy <= 40%)
+  const preSleepState = {
+    ...daytimeState,
+    hoursAwake: 13.5,
+    energy: 38,
+    mood: 52.5,
+    dailyWill: 24.5,
+  };
+  assert.equal(
+    getActionMask(preSleepState, cfg, dna)[ActionId.DHYANA],
+    true,
+    'Dhyana must unlock in pre-sleep / sleepy state'
+  );
 
+  // 3. Always 100% neutral across seeds: exact starting mood, energy, and dailyWill preserved!
+  for (let seed = 1; seed <= 30; seed++) {
+    const res = stepEnvironment(preSleepState, ActionId.DHYANA, cfg, dna, createRng(seed));
+    assert.equal(res.state.mood, preSleepState.mood, 'Dhyana must never drop or alter mood');
+    assert.equal(res.state.energy, preSleepState.energy, 'Dhyana must preserve starting energy');
+    assert.equal(res.state.dailyWill, preSleepState.dailyWill, 'Dhyana must preserve starting willpower');
+    assert.equal(res.state.dhyanaTodayHours, 0.25);
+  }
+
+  // 4. 30-minute minimum inertia (after 1 slot = 0.25h < 0.5h, holds DHYANA for slot 2)
+  const afterSlot1 = stepEnvironment(preSleepState, ActionId.DHYANA, cfg, dna, createRng(1)).state;
+  const inertiaMask = getActionMask(afterSlot1, cfg, dna);
+  assert.equal(inertiaMask[ActionId.DHYANA], true, 'Must continue Dhyana to complete 30m minimum');
+  assert.equal(inertiaMask[ActionId.CLEAN_REST], false, 'Cannot abort Dhyana after 15m before 30m minimum');
+
+  // After 2 slots (0.5h), user/agent can freely switch to SLEEP or continue up to 1.0h max
+  const afterSlot2 = stepEnvironment(afterSlot1, ActionId.DHYANA, cfg, dna, createRng(2)).state;
+  assert.equal(afterSlot2.dhyanaTodayHours, 0.5);
+  const postMinMask = getActionMask(afterSlot2, cfg, dna);
+  assert.equal(postMinMask[ActionId.DHYANA], true, 'Can continue Dhyana between 30m and 60m');
+  assert.equal(postMinMask[ActionId.CLEAN_REST], true, '30m minimum satisfied');
+
+  // 5. Hard 1.0h daily maximum cap
+  const afterSlot3 = stepEnvironment(afterSlot2, ActionId.DHYANA, cfg, dna, createRng(3)).state;
+  const afterSlot4 = stepEnvironment(afterSlot3, ActionId.DHYANA, cfg, dna, createRng(4)).state;
+  assert.equal(afterSlot4.dhyanaTodayHours, 1.0);
+  assert.equal(
+    getActionMask(afterSlot4, cfg, dna)[ActionId.DHYANA],
+    false,
+    'Dhyana must be masked off once 1.0h daily maximum is reached'
+  );
+
+  // 6. extraActionMask cleanly suppresses work recommendations when user clicks "Закончил работу сегодня"
+  const agent = MaskablePPOAgent.fromSerializedModel(PRETRAINED_CHECKPOINTS.master);
+  const extraWorkMask = Array.from(
+    { length: NUM_ACTIONS },
+    (_, id) =>
+      id !== ActionId.WORK_DEEP &&
+      id !== ActionId.WORK_SHALLOW &&
+      id !== ActionId.PULSE_WORK
+  );
+  const evalNoWork = agent.evaluate(daytimeState, cfg, dna, createRng(77), true, extraWorkMask);
+  assert.notEqual(evalNoWork.action, ActionId.WORK_DEEP);
+  assert.notEqual(evalNoWork.action, ActionId.WORK_SHALLOW);
+  assert.notEqual(evalNoWork.action, ActionId.PULSE_WORK);
+});
