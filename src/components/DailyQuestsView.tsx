@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Bell,
+  BellOff,
   Calendar,
   CheckCircle2,
   ChevronDown,
@@ -19,6 +21,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Volume2,
 } from 'lucide-react';
 import {
   ACTION_META,
@@ -101,6 +104,13 @@ import {
   startCountdownTimer,
   syncDualStateToServer,
 } from '../utils/persistenceVault';
+import {
+  computeAutoSelectedSlotsOnEntry,
+  computeLiveSlotCursor,
+  playQuarterHourChime,
+  resolveAutoTargetSlotsOnTick,
+  unlockSharedAudioContext,
+} from '../utils/slotTimelineAndChime';
 
 interface DailyQuestsViewProps {
   activeModel: SerializedModel;
@@ -209,10 +219,32 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   const [saving, setSaving] = useState<boolean>(false);
   const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Selected slots on the 96-slot timeline (empty = live current 15m check-in mode on today)
-  const [selectedSlots, setSelectedSlots] = useState<number[]>([]);
+  // Auto-select the previous completed 15-minute block on Today upon entry (and track auto-follow mode)
+  const initialTodayDateKey = initialRealDays?.todayDateKey ?? getTodayDateKey();
+  const initialDayDateKey =
+    (sharedRealDay ?? initialRealDays?.todayRecord)?.dateKey ?? initialTodayDateKey;
+  const [selectedSlots, setSelectedSlots] = useState<number[]>(() =>
+    computeAutoSelectedSlotsOnEntry(initialDayDateKey === initialTodayDateKey, Date.now())
+  );
+  const isAutoSingleSlotRef = useRef<boolean>(initialDayDateKey === initialTodayDateKey);
 
-  // Persisted UI & Borg preferences (stored in Dual-Storage so reloads/restarts never reset them)
+  // Persisted UI, Borg & 15-minute sound chime preferences (stored in Dual-Storage)
+  const soundReminderEnabled = persistedState.soundReminderEnabled;
+  const setSoundReminderEnabled = useCallback(
+    (enabled: boolean) => {
+      if (enabled) {
+        unlockSharedAudioContext();
+        if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+          Notification.requestPermission().catch(() => {});
+        }
+      }
+      onUpdatePersistedState((prev) =>
+        prev.soundReminderEnabled === enabled ? prev : { ...prev, soundReminderEnabled: enabled }
+      );
+    },
+    [onUpdatePersistedState]
+  );
+
   const instantStampOnActionClick = persistedState.instantStampOnActionClick;
   const setInstantStampOnActionClick = useCallback(
     (val: boolean) => {
@@ -345,22 +377,31 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     [onUpdatePersistedState]
   );
 
-  // Rule 5: Pure UI clock tick (1s only while countdown actively runs; 30s when paused for hoursAwake).
+  // Rule 5: Pure UI clock tick (1s while countdown runs; 5s when paused so the sub-slot arrow glides smoothly).
   // Never mutates persistedState -> zero storage writes on idle clock ticks!
   useEffect(() => {
-    const intervalMs = timerRunning ? 1000 : 30_000;
+    const intervalMs = timerRunning ? 1000 : 5000;
     const id = window.setInterval(() => setNowMs(Date.now()), intervalMs);
-    return () => window.clearInterval(id);
+    const onWakeTab = () => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', onWakeTab);
+    window.addEventListener('focus', onWakeTab);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onWakeTab);
+      window.removeEventListener('focus', onWakeTab);
+    };
   }, [timerRunning]);
 
   const todayDateKey = realDaysSummary?.todayDateKey ?? getTodayDateKey(new Date(nowMs));
   const yesterdayDateKey = useMemo(() => shiftDateKey(todayDateKey, -1), [todayDateKey]);
   const isViewingToday = selectedRealDay.dateKey === todayDateKey;
 
-  const currentLiveSlot = useMemo(() => {
-    const now = new Date(nowMs);
-    return Math.max(0, Math.min(TICKS_PER_DAY - 1, Math.floor((now.getHours() * 60 + now.getMinutes()) / 15)));
-  }, [nowMs]);
+  const liveSlotCursor = useMemo(() => computeLiveSlotCursor(nowMs), [nowMs]);
+  const currentLiveSlot = liveSlotCursor.nowSlot;
 
   const hoursAwake = useMemo(
     () =>
@@ -383,9 +424,32 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       ? customCravingBorg
       : Math.min(10, Math.round((burnIntensityBorg * 0.85 + 1.0) * 2) / 2);
 
+  // Reset slot selection ONLY when switching dates (auto-selecting previous 15m slot on Today)
+  const prevSelectedDateKeyRef = useRef<string>(selectedRealDay.dateKey);
+  useEffect(() => {
+    if (prevSelectedDateKeyRef.current !== selectedRealDay.dateKey) {
+      prevSelectedDateKeyRef.current = selectedRealDay.dateKey;
+      const isDateToday = selectedRealDay.dateKey === todayDateKey;
+      isAutoSingleSlotRef.current = isDateToday;
+      setSelectedSlots(computeAutoSelectedSlotsOnEntry(isDateToday, Date.now()));
+    }
+  }, [selectedRealDay.dateKey, todayDateKey]);
+
+  // Auto-advance selection to the newly completed 15m slot when in auto-follow mode on Today
+  useEffect(() => {
+    const nextAuto = resolveAutoTargetSlotsOnTick({
+      isViewingToday,
+      isAutoSingleSlotMode: isAutoSingleSlotRef.current,
+      currentSelectedSlots: selectedSlots,
+      nowMs,
+    });
+    if (nextAuto !== null) {
+      setSelectedSlots(nextAuto);
+    }
+  }, [isViewingToday, nowMs, selectedSlots]);
+
   // Sync wakeTimeHm & sleepDurationInput whenever selectedRealDay date or hydrated day changes
   useEffect(() => {
-    setSelectedSlots([]);
     if (selectedRealDay.wakeTimeHm) {
       setWakeTimeHm(selectedRealDay.wakeTimeHm);
     } else if (persistedState.wakeTimeHm) {
@@ -1174,6 +1238,19 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     setSaveFeedback(`Выбран Совет Мастера: «${liveAdvisor.meta.labelRu}» · таймер 15:00 запущен.`);
   };
 
+  const resetSelectionAfterSave = useCallback(
+    (savedOnToday: boolean) => {
+      if (savedOnToday) {
+        isAutoSingleSlotRef.current = true;
+        setSelectedSlots(computeAutoSelectedSlotsOnEntry(true, Date.now()));
+      } else {
+        isAutoSingleSlotRef.current = false;
+        setSelectedSlots([]);
+      }
+    },
+    []
+  );
+
   // Unified save for multi-slot / selected timeline slots (or Borg-free live slot)
   const executeBatchSave = async (
     actionToWrite: ActionId,
@@ -1226,7 +1303,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       setSaveFeedback(
         `Записано ${slotsToWrite.length} сл. (${hours} ч · ${ACTION_META[actionToWrite].shortRu}${borgSuffix}) в ${selectedRealDay.dateKey}.`
       );
-      setSelectedSlots([]);
+      resetSelectionAfterSave(isViewingToday);
       if (note.trim()) setNote('');
     } finally {
       setSaving(false);
@@ -1241,19 +1318,26 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   };
 
   // Unified Primary Form Submit:
-  // - If skipBorgRatings is checked: saves ONLY action & time slot(s) to data/real_days/ without fake Borg numbers!
-  // - If custom slots are selected on the 96-slot grid (or viewing a past day): saves batch slots to data/real_days/
-  // - Otherwise (live today mode with Borg): saves 15-min check-in to data/experiments/ AND stamps current 15-min slot!
+  // - Multi-slot selection (>= 2 slots): saves batch slots to data/real_days/
+  // - Past day OR skipBorgRatings checked: saves ONLY action & time slot(s) to data/real_days/ without fake Borg numbers!
+  // - Single slot on Today (including auto-selected previous 15m slot) with Borg enabled: saves BOTH 15m checkin AND stamps that exact slot!
   const handleUnifiedSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (selectedSlots.length > 0) {
+    if (selectedSlots.length >= 2) {
       await executeBatchSave(actualActionId, selectedSlots);
       return;
     }
 
+    const targetSingleSlot =
+      selectedSlots.length === 1 ? selectedSlots[0] : liveSlotCursor.previousCompletedSlot;
+
     if (!isViewingToday || skipBorgRatings) {
-      await executeBatchSave(actualActionId, [currentLiveSlot], isViewingToday ? 'live' : 'retroactive');
+      await executeBatchSave(
+        actualActionId,
+        [targetSingleSlot],
+        isViewingToday && targetSingleSlot === currentLiveSlot ? 'live' : 'retroactive'
+      );
       return;
     }
 
@@ -1309,7 +1393,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
           sessionId: sessionToUse.id,
           questId: selectedQuest.id,
           dateKey: todayDateKey,
-          slotIndex: currentLiveSlot,
+          slotIndex: targetSingleSlot,
           wakeTimeHm: normWake,
           sleepHoursOverride: parsedSleepHours,
           elapsedMinutes,
@@ -1359,8 +1443,9 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         sessions: [saved.session, ...prev.sessions.filter((x) => x.id !== saved.session.id)],
         checkins: [...prev.checkins.filter((x) => x.id !== saved.checkin.id), saved.checkin],
       }));
+      resetSelectionAfterSave(true);
       setSaveFeedback(
-        `Слот ${slotIndexToHm(currentLiveSlot)} и замер #${saved.session.checkinCount}/${saved.session.targetCheckins} сохранены (${ACTION_META[actualActionId].shortRu}).`
+        `Слот ${slotRangeToLabel([targetSingleSlot])} и замер #${saved.session.checkinCount}/${saved.session.targetCheckins} сохранены (${ACTION_META[actualActionId].shortRu}).`
       );
       await loadSummary();
     } catch (err) {
@@ -1797,10 +1882,46 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Every-15-Minutes Sound Reminder Toggle + Instant Chime Test */}
+            <div className="inline-flex items-center gap-1 bg-[#0B0F17] border border-[#232E42] rounded-md p-0.5">
+              <button
+                type="button"
+                aria-pressed={soundReminderEnabled}
+                data-testid="sound-reminder-toggle"
+                onClick={() => setSoundReminderEnabled(!soundReminderEnabled)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  soundReminderEnabled
+                    ? 'bg-[#172C46] text-[#E0F2FE] ring-1 ring-[#38BDF8]/70'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                {soundReminderEnabled ? (
+                  <Bell className="w-3.5 h-3.5 text-[#38BDF8]" />
+                ) : (
+                  <BellOff className="w-3.5 h-3.5 text-[#64748B]" />
+                )}
+                <span>Звук каждые 15м: {soundReminderEnabled ? 'Вкл' : 'Выкл'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="test-chime-btn"
+                onClick={() => {
+                  unlockSharedAudioContext();
+                  playQuarterHourChime(0.8);
+                }}
+                aria-label="Проверить звук уведомления 15 минут"
+                title="Проверить звуковой сигнал каждые 15 минут"
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5 text-[#38BDF8]" />
+                <span>Проверить</span>
+              </button>
+            </div>
+
             <div
               title={`Минимум ${DAILY_CALIBRATION_MIN_HOURS.toFixed(1)} ч · Потолок ${DAILY_CALIBRATION_TARGET_HOURS.toFixed(1)} ч`}
-              className="hidden sm:block relative w-32 h-1.5 bg-[#0B0F17] rounded-full overflow-hidden"
+              className="hidden sm:block relative w-28 h-1.5 bg-[#0B0F17] rounded-full overflow-hidden"
             >
               <div
                 className="h-full rounded-full transition-all duration-200"
@@ -2006,7 +2127,11 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                 selectedDay={selectedRealDay}
                 wakeTimeHm={wakeTimeHm}
                 selectedSlots={selectedSlots}
-                onChangeSelectedSlots={setSelectedSlots}
+                nowMs={nowMs}
+                onChangeSelectedSlots={(slots, meta) => {
+                  isAutoSingleSlotRef.current = Boolean(meta?.isAutoSingleSlot);
+                  setSelectedSlots(slots);
+                }}
                 onClearSlots={handleClearRealSlots}
                 busy={saving}
               />
@@ -2335,11 +2460,13 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                   <Save className="w-4 h-4" />
                   {saving
                     ? 'Сохранение...'
-                    : selectedSlots.length > 0
-                      ? `Записать ${selectedSlots.length} сл. (${(selectedSlots.length * 0.25).toFixed(2)} ч · ${ACTION_META[actualActionId].shortRu})`
-                      : isViewingToday
-                        ? `Записать слот ${slotIndexToHm(currentLiveSlot)} · ${ACTION_META[actualActionId].shortRu}`
-                        : `Записать в ${selectedRealDay.dateKey} · ${ACTION_META[actualActionId].shortRu}`}
+                    : selectedSlots.length === 1
+                      ? `Записать слот ${slotRangeToLabel(selectedSlots)} · ${ACTION_META[actualActionId].shortRu}`
+                      : selectedSlots.length > 1
+                        ? `Записать ${selectedSlots.length} сл. (${(selectedSlots.length * 0.25).toFixed(2)} ч · ${ACTION_META[actualActionId].shortRu})`
+                        : isViewingToday
+                          ? `Записать слот ${slotRangeToLabel([liveSlotCursor.previousCompletedSlot])} · ${ACTION_META[actualActionId].shortRu}`
+                          : `Записать в ${selectedRealDay.dateKey} · ${ACTION_META[actualActionId].shortRu}`}
                 </button>
               </div>
 

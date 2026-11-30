@@ -9,13 +9,15 @@ import {
   slotIndexToHm,
   slotRangeToLabel,
 } from '../sim/realDays';
+import { computeLiveSlotCursor } from '../utils/slotTimelineAndChime';
 
 export interface RealDayTimelineGridProps {
   todayDateKey: string;
   selectedDay: RealDayRecord;
   wakeTimeHm: string;
   selectedSlots: number[];
-  onChangeSelectedSlots: (slots: number[]) => void;
+  nowMs?: number;
+  onChangeSelectedSlots: (slots: number[], meta?: { isAutoSingleSlot?: boolean }) => void;
   onClearSlots: (dateKey: string, slotIndices: number[]) => Promise<void>;
   busy?: boolean;
 }
@@ -44,6 +46,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
   selectedDay,
   wakeTimeHm,
   selectedSlots,
+  nowMs,
   onChangeSelectedSlots,
   onClearSlots,
   busy = false,
@@ -51,6 +54,13 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
   const [anchorSlot, setAnchorSlot] = useState<number | null>(null);
   const [dragOrigin, setDragOrigin] = useState<number | null>(null);
   const [dragBaseSelection, setDragBaseSelection] = useState<number[]>([]);
+  const [fallbackNowMs, setFallbackNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (nowMs !== undefined) return;
+    const id = window.setInterval(() => setFallbackNowMs(Date.now()), 5000);
+    return () => window.clearInterval(id);
+  }, [nowMs]);
 
   useEffect(() => {
     setAnchorSlot(null);
@@ -70,11 +80,11 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
     };
   }, [dragOrigin]);
 
-  const nowSlot = useMemo(() => {
-    if (selectedDay.dateKey !== todayDateKey) return null;
-    const now = new Date();
-    return Math.max(0, Math.min(TICKS_PER_DAY - 1, Math.floor((now.getHours() * 60 + now.getMinutes()) / 15)));
-  }, [selectedDay.dateKey, todayDateKey]);
+  const isToday = selectedDay.dateKey === todayDateKey;
+  const effectiveNowMs = nowMs ?? fallbackNowMs;
+  const liveCursor = useMemo(() => computeLiveSlotCursor(effectiveNowMs), [effectiveNowMs]);
+  const nowSlot = isToday ? liveCursor.nowSlot : null;
+  const prevSlot = isToday ? liveCursor.previousCompletedSlot : null;
 
   const wakeSlot = useMemo(
     () => hmToSlotIndex(selectedDay.wakeTimeHm ?? wakeTimeHm),
@@ -82,32 +92,35 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
   );
 
   const missedSlotsList = useMemo(() => {
-    const upTo = selectedDay.dateKey === todayDateKey ? (nowSlot ?? TICKS_PER_DAY - 1) : TICKS_PER_DAY - 1;
+    const upTo = isToday ? Math.max(0, (nowSlot ?? 1) - 1) : TICKS_PER_DAY - 1;
     return findMissedSlotIndices(selectedDay, selectedDay.wakeTimeHm ?? wakeTimeHm, upTo);
-  }, [selectedDay, todayDateKey, nowSlot, wakeTimeHm]);
+  }, [selectedDay, isToday, nowSlot, wakeTimeHm]);
 
   const missedSet = useMemo(() => new Set(missedSlotsList), [missedSlotsList]);
   const selectedSet = useMemo(() => new Set(selectedSlots), [selectedSlots]);
 
   const handleCellToggle = (slot: number, shiftKey: boolean) => {
     if (shiftKey && anchorSlot !== null) {
-      onChangeSelectedSlots(buildRange(anchorSlot, slot));
+      onChangeSelectedSlots(buildRange(anchorSlot, slot), { isAutoSingleSlot: false });
       return;
     }
     setAnchorSlot(slot);
     if (selectedSlots.length === 1 && selectedSlots[0] === slot) {
-      onChangeSelectedSlots([]);
+      onChangeSelectedSlots([], { isAutoSingleSlot: false });
       return;
     }
     if (selectedSlots.includes(slot)) {
-      onChangeSelectedSlots(selectedSlots.filter((s) => s !== slot));
+      onChangeSelectedSlots(
+        selectedSlots.filter((s) => s !== slot),
+        { isAutoSingleSlot: false }
+      );
       return;
     }
-    onChangeSelectedSlots([...selectedSlots, slot].sort((a, b) => a - b));
+    onChangeSelectedSlots([...selectedSlots, slot].sort((a, b) => a - b), { isAutoSingleSlot: false });
   };
 
   const handleSelectGapToNow = () => {
-    const targetEnd = nowSlot ?? TICKS_PER_DAY - 1;
+    const targetEnd = isToday ? (prevSlot ?? 0) : TICKS_PER_DAY - 1;
     let start = wakeSlot ?? 0;
     for (let i = targetEnd; i >= 0; i--) {
       if (selectedDay.slots[i]) {
@@ -116,10 +129,10 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
       }
     }
     if (start > targetEnd) {
-      start = Math.max(0, targetEnd - 3);
+      start = Math.max(0, targetEnd);
     }
     setAnchorSlot(start);
-    onChangeSelectedSlots(buildRange(start, targetEnd));
+    onChangeSelectedSlots(buildRange(start, targetEnd), { isAutoSingleSlot: false });
   };
 
   const handleSelectAllMissed = () => {
@@ -128,7 +141,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
       return;
     }
     setAnchorSlot(missedSlotsList[0]);
-    onChangeSelectedSlots(missedSlotsList);
+    onChangeSelectedSlots(missedSlotsList, { isAutoSingleSlot: false });
   };
 
   const handleQuickDuration = (slotsCount: number) => {
@@ -146,35 +159,64 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
       } else if (wakeSlot !== null) {
         start = wakeSlot;
       } else {
-        start = nowSlot !== null ? Math.max(0, nowSlot - slotsCount + 1) : 48;
+        start = nowSlot !== null ? Math.max(0, nowSlot - slotsCount) : 48;
       }
     }
     const end = Math.min(TICKS_PER_DAY - 1, start + slotsCount - 1);
     setAnchorSlot(start);
-    onChangeSelectedSlots(buildRange(start, end));
+    onChangeSelectedSlots(buildRange(start, end), { isAutoSingleSlot: false });
   };
 
   const st = selectedDay.stats;
   const effectiveSleep = getEffectiveDaySleepHours(selectedDay);
+  const isPrevSelected = prevSlot !== null && selectedSlots.length === 1 && selectedSlots[0] === prevSlot;
+  const isNowSelected = nowSlot !== null && selectedSlots.length === 1 && selectedSlots[0] === nowSlot;
+
+  const singleSelectedEntry =
+    selectedSlots.length === 1 ? (selectedDay.slots[selectedSlots[0]] ?? null) : null;
 
   return (
     <div className="space-y-3">
-      {/* Compact Selection Toolbar */}
+      {/* Compact Selection Toolbar with Auto-Previous 15m Slot & Current Live Slot */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
+          {prevSlot !== null && (
+            <button
+              type="button"
+              data-testid="select-prev-slot-btn"
+              onClick={() => {
+                setAnchorSlot(prevSlot);
+                onChangeSelectedSlots([prevSlot], { isAutoSingleSlot: true });
+              }}
+              className={`px-2.5 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer font-mono tabular-nums ${
+                isPrevSelected
+                  ? 'bg-[#172C46] text-white ring-1 ring-[#38BDF8]'
+                  : 'bg-[#0B0F17] text-[#CBD5E1] hover:text-white hover:bg-[#1E293B]'
+              }`}
+            >
+              Прошлый · {slotRangeToLabel([prevSlot])}
+            </button>
+          )}
+
           {nowSlot !== null && (
             <button
               type="button"
-              onClick={() => onChangeSelectedSlots([])}
-              className={`px-2.5 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                selectedSlots.length === 0
-                  ? 'bg-[#172234] text-[#38BDF8] ring-1 ring-[#38BDF8]/70'
-                  : 'bg-[#0B0F17] text-[#94A3B8] hover:text-white'
+              data-testid="select-now-slot-btn"
+              onClick={() => {
+                setAnchorSlot(nowSlot);
+                onChangeSelectedSlots([nowSlot], { isAutoSingleSlot: false });
+              }}
+              className={`px-2.5 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer font-mono tabular-nums ${
+                isNowSelected
+                  ? 'bg-[#172C46] text-white ring-1 ring-[#38BDF8]'
+                  : 'bg-[#0B0F17] text-[#94A3B8] hover:text-white hover:bg-[#1E293B]'
               }`}
+              title={`Текущий идущий слот (${liveCursor.currentHm} — прошло ${Math.floor(liveCursor.minutesIntoSlot)} из 15 мин)`}
             >
-              Сейчас · {slotIndexToHm(nowSlot)}
+              Сейчас · {slotIndexToHm(nowSlot)} ({Math.floor(liveCursor.minutesIntoSlot)}/15м)
             </button>
           )}
+
           <button
             type="button"
             onClick={handleSelectAllMissed}
@@ -215,25 +257,51 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                 <Eraser className="w-3.5 h-3.5" />
                 Очистить
               </button>
-              <button
-                type="button"
-                onClick={() => onChangeSelectedSlots([])}
-                className="px-2 py-1.5 text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                Снять ({selectedSlots.length})
-              </button>
+              {selectedSlots.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeSelectedSlots(prevSlot !== null ? [prevSlot] : [], {
+                      isAutoSingleSlot: prevSlot !== null,
+                    })
+                  }
+                  className="px-2 py-1.5 text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  К прошлому 15м
+                </button>
+              )}
             </>
           )}
         </div>
 
-        <div className="font-mono tabular-nums text-[#94A3B8]" data-testid="selected-slots-summary">
-          {selectedSlots.length > 0
-            ? `Выделено: ${selectedSlots.length} сл. · ${(selectedSlots.length * 0.25).toFixed(2)} ч (${slotRangeToLabel(selectedSlots)})`
-            : `Размечено: ${st.loggedHours.toFixed(2)} / 24 ч (${st.coveragePct}%)`}
+        <div className="font-mono tabular-nums text-xs" data-testid="selected-slots-summary">
+          {selectedSlots.length === 1 ? (
+            <span className="text-[#E2E8F0]">
+              Выбран:{' '}
+              <strong className="text-[#38BDF8] font-semibold">
+                {slotRangeToLabel(selectedSlots)}
+              </strong>{' '}
+              <span className="text-[#94A3B8]">
+                ({singleSelectedEntry ? ACTION_META[singleSelectedEntry.actionId].shortRu : 'не записан'})
+              </span>
+            </span>
+          ) : selectedSlots.length > 1 ? (
+            <span className="text-[#E2E8F0]">
+              Выделено:{' '}
+              <strong className="text-[#38BDF8] font-semibold">
+                {selectedSlots.length} сл. · {(selectedSlots.length * 0.25).toFixed(2)} ч (
+                {slotRangeToLabel(selectedSlots)})
+              </strong>
+            </span>
+          ) : (
+            <span className="text-[#94A3B8]">
+              Размечено: {st.loggedHours.toFixed(2)} / 24 ч ({st.coveragePct}%)
+            </span>
+          )}
         </div>
       </div>
 
-      {/* 4 Readable 6-Hour Rows (6 aligned hour blocks × 4 quarter-hour slots per row, LMB drag-select) */}
+      {/* 4 Readable 6-Hour Rows (with proportional white sub-slot live arrow underneath current 15m block) */}
       <div className="space-y-2 select-none touch-none" data-testid="real-day-96-grid">
         {QUARTER_DAY_ROWS.map((row) => (
           <div
@@ -245,7 +313,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
               <span className="text-[10px] font-mono tabular-nums text-[#64748B] leading-tight">{row.range}</span>
             </div>
 
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-x-2 gap-y-2 bg-[#0B0F17] px-2 py-1.5 rounded-md">
+            <div className="grid grid-cols-3 sm:grid-cols-6 gap-x-2 gap-y-3 bg-[#0B0F17] px-2 pt-1.5 pb-3 rounded-md">
               {Array.from({ length: 6 }, (_, h) => {
                 const hourStartSlot = row.offset + h * 4;
                 const hourHm = slotIndexToHm(hourStartSlot);
@@ -260,7 +328,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                       {mobileRowEndHm && <span className="sm:hidden text-[#64748B]">{mobileRowEndHm}</span>}
                     </div>
 
-                    <div className="grid grid-cols-4 gap-[2px]">
+                    <div className="grid grid-cols-4 gap-[3px]">
                       {Array.from({ length: 4 }, (_, q) => {
                         const slot = hourStartSlot + q;
                         const entry = selectedDay.slots[slot] ?? null;
@@ -271,12 +339,23 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                         const meta = entry ? ACTION_META[entry.actionId] : null;
                         const hm = slotIndexToHm(slot);
 
+                        const cellBg = meta
+                          ? meta.color
+                          : isSel
+                            ? '#183B5E'
+                            : isMissed
+                              ? '#1A2438'
+                              : '#151E2E';
+
                         return (
                           <button
                             key={slot}
                             type="button"
-                            aria-label={`Слот ${hm} ${meta ? meta.shortRu : isMissed ? 'пропущено' : 'пусто'}${entry?.note ? ` · заметка: ${entry.note}` : ''}`}
-                            title={`${hm} — ${
+                            data-slot-index={slot}
+                            data-selected={isSel ? 'true' : 'false'}
+                            aria-pressed={isSel}
+                            aria-label={`Слот ${hm} ${meta ? meta.shortRu : isMissed ? 'пропущено' : 'пусто'}${isSel ? ' · выбран' : ''}${isNow ? ` · сейчас ${liveCursor.currentHm}` : ''}${entry?.note ? ` · заметка: ${entry.note}` : ''}`}
+                            title={`${slotRangeToLabel([slot])} — ${
                               meta
                                 ? `${meta.labelRu}${
                                     entry?.dailyWillBorg !== null && entry?.dailyWillBorg !== undefined
@@ -284,14 +363,16 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                                       : ''
                                   }${entry?.note ? ` · «${entry.note}»` : ''}`
                                 : isMissed
-                                  ? 'Пропущенный слот (зажми ЛКМ и выдели)'
+                                  ? 'Пропущенный слот (клик или зажми ЛКМ)'
                                   : 'Не заполнено'
-                            }`}
+                            }${isNow ? ` · Сейчас ${liveCursor.currentHm} (${liveCursor.minutesIntoSlot.toFixed(1)}/15 мин)` : ''}`}
                             onPointerDown={(e) => {
                               if (e.button !== 0) return;
                               e.preventDefault();
                               if (e.shiftKey && anchorSlot !== null) {
-                                onChangeSelectedSlots(buildRange(anchorSlot, slot));
+                                onChangeSelectedSlots(buildRange(anchorSlot, slot), {
+                                  isAutoSingleSlot: false,
+                                });
                                 return;
                               }
                               const additive = e.ctrlKey || e.metaKey;
@@ -300,15 +381,19 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                               setDragOrigin(slot);
                               setAnchorSlot(slot);
                               if (!additive && selectedSlots.length === 1 && selectedSlots[0] === slot) {
-                                onChangeSelectedSlots([]);
+                                onChangeSelectedSlots([], { isAutoSingleSlot: false });
                               } else {
-                                onChangeSelectedSlots(mergeUniqueSorted(base, [slot]));
+                                onChangeSelectedSlots(mergeUniqueSorted(base, [slot]), {
+                                  isAutoSingleSlot: false,
+                                });
                               }
                             }}
                             onPointerEnter={() => {
                               if (dragOrigin !== null) {
                                 const dragged = buildRange(dragOrigin, slot);
-                                onChangeSelectedSlots(mergeUniqueSorted(dragBaseSelection, dragged));
+                                onChangeSelectedSlots(mergeUniqueSorted(dragBaseSelection, dragged), {
+                                  isAutoSingleSlot: false,
+                                });
                               }
                             }}
                             onKeyDown={(e) => {
@@ -318,26 +403,61 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                               }
                             }}
                             style={{
-                              backgroundColor: meta ? meta.color : isMissed ? '#1A2438' : '#151E2E',
+                              backgroundColor: cellBg,
                               opacity: isSel ? 1 : meta ? 0.94 : isMissed ? 0.92 : 0.72,
                             }}
-                            className={`h-6 rounded-[3px] transition-transform cursor-pointer relative ${
+                            className={`h-6 rounded-[3px] transition-all duration-100 cursor-pointer relative overflow-visible ${
                               isSel
-                                ? 'ring-2 ring-white z-10 scale-y-105'
-                                : isNow
-                                  ? 'ring-1 ring-[#38BDF8]'
-                                  : isWake
-                                    ? 'ring-1 ring-[#FBBF24]'
+                                ? meta
+                                  ? 'ring-2 ring-white shadow-[0_0_0_2px_#0B0F17,0_0_10px_rgba(255,255,255,0.5)] z-20 scale-y-110'
+                                  : 'ring-2 ring-[#38BDF8] shadow-[inset_0_0_0_1px_rgba(255,255,255,0.9),0_0_10px_rgba(56,189,248,0.5)] z-20 scale-y-110'
+                                : isWake
+                                  ? 'ring-1 ring-[#FBBF24]'
+                                  : isNow
+                                    ? 'ring-1 ring-white/55'
                                     : isMissed
                                       ? 'border border-dashed border-[#38BDF8]/40 hover:border-[#38BDF8]'
                                       : 'hover:opacity-100'
                             }`}
                           >
+                            {/* Unmistakable center target marker on selected slot(s) */}
+                            {isSel && (
+                              <span
+                                aria-hidden="true"
+                                data-testid={`selected-slot-pip-${slot}`}
+                                className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-white shadow-[0_0_3px_rgba(0,0,0,0.85)] pointer-events-none"
+                              />
+                            )}
+
+                            {/* Note indicator dot */}
                             {entry?.note && (
                               <span
                                 aria-hidden="true"
                                 className="absolute top-[2px] right-[2px] w-1 h-1 rounded-full bg-white/95 pointer-events-none"
                               />
+                            )}
+
+                            {/* White proportional sub-slot arrow underneath the currently running 15m block (e.g. 5m = 33.3% = 1/3) */}
+                            {isNow && (
+                              <span
+                                aria-hidden="true"
+                                data-testid="live-subslot-arrow"
+                                data-slot={slot}
+                                data-progress-pct={liveCursor.progressPercent}
+                                style={{ left: `${liveCursor.progressPercent}%` }}
+                                className="absolute bottom-[-8px] -translate-x-1/2 flex flex-col items-center pointer-events-none z-30"
+                              >
+                                <span className="w-[1.5px] h-[5px] bg-white rounded-full shadow-[0_0_3px_rgba(0,0,0,0.95)]" />
+                                <svg
+                                  width="8"
+                                  height="6"
+                                  viewBox="0 0 8 6"
+                                  fill="none"
+                                  className="-mt-[1px] drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]"
+                                >
+                                  <path d="M4 0L8 6H0L4 0Z" fill="#FFFFFF" />
+                                </svg>
+                              </span>
                             )}
                           </button>
                         );
@@ -351,7 +471,32 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
         ))}
       </div>
 
-      {/* Clean Single-Row Daily Totals Strip (No Nested Card Boxes) */}
+      {/* Legend + Clean Single-Row Daily Totals Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8] pt-0.5">
+        <div className="flex flex-wrap items-center gap-3">
+          {isToday && (
+            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums text-[#CBD5E1]">
+              <svg width="8" height="6" viewBox="0 0 8 6" fill="none" aria-hidden="true">
+                <path d="M4 0L8 6H0L4 0Z" fill="#FFFFFF" />
+              </svg>
+              <span>
+                Сейчас {liveCursor.currentHm} · {Math.floor(liveCursor.minutesIntoSlot)}/15 мин (
+                {Math.round(liveCursor.progressPercent)}% слота {slotIndexToHm(liveCursor.nowSlot)})
+              </span>
+            </span>
+          )}
+          <span className="inline-flex items-center gap-1.5">
+            <span className="w-2.5 h-2.5 rounded-[2px] bg-[#183B5E] ring-1 ring-[#38BDF8] inline-flex items-center justify-center">
+              <span className="w-1 h-1 rounded-full bg-white" />
+            </span>
+            <span>Выбранный слот для записи</span>
+          </span>
+        </div>
+        <span className="font-mono tabular-nums text-[#64748B]">
+          Покрытие суток: {st.loggedHours.toFixed(2)} / 24 ч ({st.coveragePct}%)
+        </span>
+      </div>
+
       <div className="grid grid-cols-3 sm:grid-cols-7 gap-x-4 gap-y-2 pt-2 border-t border-[#1E293B] text-xs">
         {[
           { label: 'Сон', val: `${effectiveSleep.toFixed(2)} ч`, color: '#818CF8' },

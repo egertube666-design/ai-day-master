@@ -69,6 +69,7 @@ export interface PersistedAppState {
   skipBorgRatings: boolean;
   batchBorgMode: BatchSlotBorgMode;
   instantStampOnActionClick: boolean;
+  soundReminderEnabled: boolean;
   draftNote: string;
   countdownTimer: PersistedCountdownTimer;
   physicsConfig: PhysicsConfig;
@@ -432,6 +433,8 @@ export function sanitizeLoadedState(
     batchBorgMode,
     instantStampOnActionClick:
       typeof r.instantStampOnActionClick === 'boolean' ? r.instantStampOnActionClick : false,
+    soundReminderEnabled:
+      typeof r.soundReminderEnabled === 'boolean' ? r.soundReminderEnabled : true,
     draftNote: typeof r.draftNote === 'string' ? r.draftNote.slice(0, 500) : '',
     countdownTimer: sanitizeCountdownTimer(r.countdownTimer),
     physicsConfig: sanitizePhysicsConfig(r.physicsConfig),

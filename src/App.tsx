@@ -12,10 +12,12 @@ import { ExperimentsSummaryResponse, getTodayDateKey } from './sim/experiments';
 import {
   computeRollingHistoryFromRealDays,
   createEmptyRealDay,
+  hmToSlotIndex,
   mergeRealDayRecords,
   RealDayIndexRow,
   RealDayRecord,
   RealDaysSummaryResponse,
+  slotRangeToLabel,
 } from './sim/realDays';
 import {
   computeDailyWillCap,
@@ -47,6 +49,12 @@ import {
   savePersistedState,
   syncDualStateToServer,
 } from './utils/persistenceVault';
+import {
+  computeLiveSlotCursor,
+  playQuarterHourChime,
+  shouldTriggerQuarterChime,
+  unlockSharedAudioContext,
+} from './utils/slotTimelineAndChime';
 
 const TABS: { id: PersistedTabId; label: string }[] = [
   { id: 'colony', label: 'Колония' },
@@ -313,6 +321,119 @@ export default function App() {
       );
     });
   }, [isDualHydrated, bootstrapRealDays, bootstrapExperiments]);
+
+  // Global 15-Minute Sound Notification & Unlogged Previous-Slot Title Reminder
+  const lastQuarterEpochRef = useRef<number | null>(null);
+  const lastCountdownDoneEndsAtRef = useRef<number | null>(null);
+
+  const syncDocumentTitleForPreviousSlot = useCallback((nowMs: number) => {
+    if (typeof document === 'undefined') return;
+    const cursor = computeLiveSlotCursor(nowMs);
+    const todayKey = getTodayDateKey(new Date(nowMs));
+    const st = persistedStateRef.current;
+    const todayRec = st.historyByDate[todayKey];
+    const wakeHm = todayRec?.wakeTimeHm ?? st.wakeTimeHm;
+    const wakeSlot = hmToSlotIndex(wakeHm ?? '') ?? 0;
+    const prevSlot = cursor.previousCompletedSlot;
+    const isPrevUnloggedAfterWake =
+      cursor.nowSlot > wakeSlot && prevSlot >= wakeSlot && !todayRec?.slots?.[prevSlot];
+
+    const nextTitle = isPrevUnloggedAfterWake
+      ? `Отметь ${slotRangeToLabel([prevSlot])} — Chronos Twin`
+      : 'Chronos Twin — RL Life Simulator';
+    if (document.title !== nextTitle) {
+      document.title = nextTitle;
+    }
+  }, []);
+
+  useEffect(() => {
+    syncDocumentTitleForPreviousSlot(Date.now());
+  }, [persistedState.historyByDate, persistedState.wakeTimeHm, syncDocumentTitleForPreviousSlot]);
+
+  useEffect(() => {
+    const handleGestureUnlock = () => {
+      unlockSharedAudioContext();
+    };
+    window.addEventListener('pointerdown', handleGestureUnlock, { passive: true });
+    window.addEventListener('keydown', handleGestureUnlock, { passive: true });
+
+    const evaluateHeartbeat = (nowMs: number) => {
+      const cursor = computeLiveSlotCursor(nowMs);
+      const st = persistedStateRef.current;
+
+      if (lastQuarterEpochRef.current === null) {
+        lastQuarterEpochRef.current = cursor.quarterEpochIndex;
+      } else if (
+        shouldTriggerQuarterChime(
+          lastQuarterEpochRef.current,
+          cursor.quarterEpochIndex,
+          st.soundReminderEnabled
+        )
+      ) {
+        lastQuarterEpochRef.current = cursor.quarterEpochIndex;
+        playQuarterHourChime(0.75);
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try {
+            new Notification('Chronos Twin · прошли 15 минут', {
+              body: `Отметь прошлый блок ${slotRangeToLabel([cursor.previousCompletedSlot])}`,
+              tag: 'chronos-quarter-hour-chime',
+            });
+          } catch {
+            // Ignore browser notification restrictions inside iframe
+          }
+        }
+      } else {
+        lastQuarterEpochRef.current = cursor.quarterEpochIndex;
+      }
+
+      // Also chime once when an active manual 15:00 countdown crosses 00:00
+      const ct = st.countdownTimer;
+      if (ct.endsAtMs !== null && nowMs >= ct.endsAtMs) {
+        if (lastCountdownDoneEndsAtRef.current !== ct.endsAtMs) {
+          lastCountdownDoneEndsAtRef.current = ct.endsAtMs;
+          if (st.soundReminderEnabled) {
+            playQuarterHourChime(0.8);
+          }
+        }
+      }
+
+      syncDocumentTitleForPreviousSlot(nowMs);
+    };
+
+    evaluateHeartbeat(Date.now());
+
+    let chimeWorker: Worker | null = null;
+    try {
+      chimeWorker = new Worker(new URL('./utils/chimeHeartbeat.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      chimeWorker.onmessage = (ev: MessageEvent<{ type?: string; nowMs?: number }>) => {
+        if (ev.data?.type === 'heartbeat') {
+          evaluateHeartbeat(ev.data.nowMs ?? Date.now());
+        }
+      };
+    } catch {
+      chimeWorker = null;
+    }
+
+    const fallbackIntervalId = window.setInterval(() => evaluateHeartbeat(Date.now()), 5000);
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        evaluateHeartbeat(Date.now());
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('focus', onVisibilityOrFocus);
+
+    return () => {
+      window.removeEventListener('pointerdown', handleGestureUnlock);
+      window.removeEventListener('keydown', handleGestureUnlock);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      window.clearInterval(fallbackIntervalId);
+      chimeWorker?.terminate();
+    };
+  }, [syncDocumentTitleForPreviousSlot]);
 
   // Resolve active neural model for Live Advisor & warm-start fine-tuning
   const activeNeuralModel: SerializedModel = useMemo(() => {
