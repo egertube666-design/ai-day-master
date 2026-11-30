@@ -275,14 +275,14 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                           <button
                             key={slot}
                             type="button"
-                            aria-label={`Слот ${hm} ${meta ? meta.shortRu : isMissed ? 'пропущено' : 'пусто'}`}
+                            aria-label={`Слот ${hm} ${meta ? meta.shortRu : isMissed ? 'пропущено' : 'пусто'}${entry?.note ? ` · заметка: ${entry.note}` : ''}`}
                             title={`${hm} — ${
                               meta
                                 ? `${meta.labelRu}${
                                     entry?.dailyWillBorg !== null && entry?.dailyWillBorg !== undefined
                                       ? ` · бак ${entry.dailyWillBorg}/10`
                                       : ''
-                                  }`
+                                  }${entry?.note ? ` · «${entry.note}»` : ''}`
                                 : isMissed
                                   ? 'Пропущенный слот (зажми ЛКМ и выдели)'
                                   : 'Не заполнено'
@@ -332,7 +332,14 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineGridProps> = ({
                                       ? 'border border-dashed border-[#38BDF8]/40 hover:border-[#38BDF8]'
                                       : 'hover:opacity-100'
                             }`}
-                          />
+                          >
+                            {entry?.note && (
+                              <span
+                                aria-hidden="true"
+                                className="absolute top-[2px] right-[2px] w-1 h-1 rounded-full bg-white/95 pointer-events-none"
+                              />
+                            )}
+                          </button>
                         );
                       })}
                     </div>

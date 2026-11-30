@@ -8,15 +8,20 @@ import { ActionId, DEFAULT_PHYSICS_CONFIG } from './types';
 import { buildFallbackDNA } from './csvParser';
 import { calibratePhysicsFromCheckins } from './experiments';
 import {
+  appendDayNoteToRecord,
   applyBatchSlotsToDay,
   clearSlotsOnDay,
   computeRollingHistoryFromRealDays,
+  computeWakingOnionContext,
   createEmptyRealDay,
   extractCalibrationCheckinsFromRealDays,
   findMissedSlotIndices,
   getEffectiveDaySleepHours,
   isValidDateKey,
+  mergeRealDayRecords,
+  normalizeDayNotesLog,
   reconstructRealDayStateAtSlot,
+  removeDayNoteFromRecord,
   shiftDateKey,
   slotIndexToHm,
   slotRangeToLabel,
@@ -226,5 +231,131 @@ test('Space-separated wakeTimeHm normalizes cleanly and sleepHoursOverride feeds
   assert.equal(snap.state.sleepLastNightHours, 6.5);
   assert.equal(snap.state.sleepTodayHours, 6.5);
 });
+
+test('Message 29: computeWakingOnionContext hides -15m onion marks on last sleep slot, first post-sleep slot, and initial day reading', () => {
+  let day = createEmptyRealDay('2026-11-30', '14:26');
+  // Stamp sleep slots 14..56 (03:30..14:15), plus a Borg reading on last sleep slot 56
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: Array.from({ length: 42 }, (_, i) => 14 + i),
+    actionId: ActionId.SLEEP,
+    source: 'retroactive',
+    borgMode: 'none',
+    wakeTimeHm: '14:26',
+  });
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [56], // last sleep slot 14:00–14:15
+    actionId: ActionId.SLEEP,
+    source: 'retroactive',
+    startBorg: { energyBorg: 8.0, dailyWillBorg: 8.5, burnBorg: 1.0, moodBorg: 6.5 },
+    endBorg: { energyBorg: 8.0, dailyWillBorg: 8.5, burnBorg: 1.0, moodBorg: 6.5 },
+  });
+
+  // 1. Editing last sleep slot 56 -> initial reading (no onion!)
+  const ctxLastSleep = computeWakingOnionContext(day, [56], 56, '14:26', ActionId.SLEEP);
+  assert.equal(ctxLastSleep.isInitialDayReading, true);
+  assert.equal(ctxLastSleep.previousSlots.length, 0);
+
+  // 2. First slot right after sleep (slot 57 = 14:15–14:30 or wake slot 57/58) -> initial reading (no onion!)
+  const ctxFirstPostSleep = computeWakingOnionContext(day, [57], 57, '14:26', ActionId.PULSE_WORK);
+  assert.equal(ctxFirstPostSleep.isInitialDayReading, true);
+  assert.equal(ctxFirstPostSleep.previousSlots.length, 0);
+
+  // 3. Log first waking slot 58 with Borg, then inspect slot 59 -> NOW onion appears!
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [58],
+    actionId: ActionId.PULSE_WORK,
+    source: 'live',
+    startBorg: { energyBorg: 7.5, dailyWillBorg: 8.0, burnBorg: 2.5, moodBorg: 6.0 },
+    endBorg: { energyBorg: 7.5, dailyWillBorg: 8.0, burnBorg: 2.5, moodBorg: 6.0 },
+  });
+  const ctxSecondWaking = computeWakingOnionContext(day, [59], 59, '14:26', ActionId.PULSE_WORK);
+  assert.equal(ctxSecondWaking.isInitialDayReading, false);
+  assert.equal(ctxSecondWaking.previousSlots.length, 1);
+  assert.equal(ctxSecondWaking.previousSlots[0].slot, 58);
+});
+
+test('Message 29 & 30: borgMode "none" skips Borg stats, "auto_end" interpolates from preceding anchor, and notesLog never overwrites earlier notes', () => {
+  let day = createEmptyRealDay('2026-11-30', '14:26');
+
+  // Anchor reading at slot 58 (dailyWill = 8.0) + Note #1
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [58],
+    actionId: ActionId.CHORES,
+    source: 'live',
+    dayNote: 'Позавтракал после пробуждения',
+    startBorg: { energyBorg: 8.0, dailyWillBorg: 8.0, burnBorg: 1.5, moodBorg: 6.5 },
+    endBorg: { energyBorg: 8.0, dailyWillBorg: 8.0, burnBorg: 1.5, moodBorg: 6.5 },
+  });
+
+  // Skip-Borg ("ХЗ / не знаю") on slots 59..60 + Note #2 -> nulls Borg so statistics are never polluted, keeps Note #1!
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [59, 60],
+    actionId: ActionId.CLEAN_REST,
+    source: 'retroactive',
+    borgMode: 'none',
+    dayNote: 'Отвлекался — ощущения ХЗ',
+    startBorg: { energyBorg: 1.0, dailyWillBorg: 1.0, burnBorg: 9.0, moodBorg: 1.0 },
+    endBorg: { energyBorg: 1.0, dailyWillBorg: 1.0, burnBorg: 9.0, moodBorg: 1.0 },
+  });
+  assert.equal(day.slots[59]?.dailyWillBorg, null);
+  assert.equal(day.slots[60]?.dailyWillBorg, null);
+  assert.equal(day.stats.avgDailyWillBorg, 8.0, 'Skipped Borg slots must not drag down daily Borg average');
+
+  // Case A: auto_end after a 30m unrated gap (slots 59..60 had Borg = null):
+  // Pins Borg ONLY to the final slot (64) without fabricating fake trajectories across the unrated gap!
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [61, 62, 63, 64],
+    actionId: ActionId.PRACTICE_DEEP,
+    source: 'retroactive',
+    borgMode: 'auto_end',
+    dayNote: 'Плотный блок практики 1 час',
+    endBorg: { energyBorg: 6.0, dailyWillBorg: 6.0, burnBorg: 4.5, moodBorg: 5.5 },
+  });
+  assert.equal(day.slots[61]?.dailyWillBorg, null);
+  assert.equal(day.slots[64]?.dailyWillBorg, 6.0);
+
+  // Case B: auto_end directly following Borg anchor slot 64 (dailyWill = 6.0) -> ending at 2.0 across [65..68]:
+  // Automatically interpolates 5.0 -> 4.0 -> 3.0 -> 2.0!
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-30',
+    slotIndices: [65, 66, 67, 68],
+    actionId: ActionId.PRACTICE_DEEP,
+    source: 'retroactive',
+    borgMode: 'auto_end',
+    endBorg: { energyBorg: 4.5, dailyWillBorg: 2.0, burnBorg: 7.5, moodBorg: 5.0 },
+  });
+  assert.equal(day.slots[65]?.dailyWillBorg, 5.0);
+  assert.equal(day.slots[68]?.dailyWillBorg, 2.0);
+
+  // Verify ALL 3 notes are preserved in chronological order + notes_journal.jsonl is git-tracked
+  const notes = normalizeDayNotesLog(day);
+  assert.equal(notes.length, 3);
+  assert.equal(notes[0].text, 'Позавтракал после пробуждения');
+  assert.equal(notes[1].text, 'Отвлекался — ощущения ХЗ');
+  assert.equal(notes[2].text, 'Плотный блок практики 1 час');
+
+  // Delete middle note cleanly
+  const afterDel = removeDayNoteFromRecord(day, notes[1].id);
+  assert.equal(normalizeDayNotesLog(afterDel).length, 2);
+
+  // Merge two copies of the same day with different notes
+  const otherCopy = appendDayNoteToRecord(createEmptyRealDay('2026-11-30'), {
+    id: 'extra_note',
+    text: 'Вечерняя заметка',
+    timeHm: '21:00',
+  }).day;
+  const merged = mergeRealDayRecords(afterDel, otherCopy);
+  assert.equal(normalizeDayNotesLog(merged).length, 3);
+
+  const gitRes = checkGitIgnoreWithProjectRules(['data/real_days/notes_journal.jsonl']);
+  assert.equal(gitRes['data/real_days/notes_journal.jsonl'], false);
+});
+
 
 

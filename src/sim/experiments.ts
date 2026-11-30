@@ -674,9 +674,16 @@ export function calibratePhysicsFromCheckins(
     bySession.set(c.sessionId, arr);
 
     const dayKey = c.timestamp.slice(0, 10);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(dayKey) && c.actualActionId !== ActionId.SLEEP) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) {
       const existing = earliestByDay.get(dayKey);
-      if (!existing || c.timestamp.localeCompare(existing.timestamp) < 0) {
+      // Prefer earliest waking reading, or a wake-up reading recorded on the final block of sleep if no earlier waking reading exists
+      if (!existing) {
+        earliestByDay.set(dayKey, c);
+      } else if (existing.actualActionId === ActionId.SLEEP && c.actualActionId !== ActionId.SLEEP) {
+        if (c.timestamp.localeCompare(existing.timestamp) <= 0 || existing.dailyWillBorg === c.dailyWillBorg) {
+          earliestByDay.set(dayKey, c);
+        }
+      } else if (c.actualActionId !== ActionId.SLEEP && c.timestamp.localeCompare(existing.timestamp) < 0) {
         earliestByDay.set(dayKey, c);
       }
     }

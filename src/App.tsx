@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Square } from 'lucide-react';
 import {
   CalibratedDNA,
-  DEFAULT_PHYSICS_CONFIG,
   PhysicsConfig,
   SerializedModel,
   SimState,
@@ -13,6 +12,8 @@ import { ExperimentsSummaryResponse, getTodayDateKey } from './sim/experiments';
 import {
   computeRollingHistoryFromRealDays,
   createEmptyRealDay,
+  mergeRealDayRecords,
+  RealDayIndexRow,
   RealDayRecord,
   RealDaysSummaryResponse,
 } from './sim/realDays';
@@ -23,7 +24,7 @@ import {
   RngFn,
   stepEnvironment,
 } from './sim/lifeEnv';
-import { MaskablePPOAgent, selectHeroicBlitzAction, validateSerializedModel } from './rl/ppo';
+import { MaskablePPOAgent, selectHeroicBlitzAction } from './rl/ppo';
 import { PRETRAINED_CHECKPOINTS } from './rl/pretrainedModels';
 import type { WorkerInboundMessage, WorkerOutboundMessage } from './rl/trainer.worker';
 import {
@@ -33,22 +34,26 @@ import {
   SimDaySnapshotEntry,
 } from './components/ColonyView';
 import { DailyQuestsView } from './components/DailyQuestsView';
+import {
+  DEFAULT_APP_PHYSICS_CONFIG,
+  hydrateFromDualStorage,
+  loadPersistedState,
+  mergeHistorySafely,
+  needsDualStateToServerSync,
+  PersistedAppState,
+  PersistedTabId,
+  readRawLocalStorage,
+  reconcileStateWithServerBootstrap,
+  savePersistedState,
+  syncDualStateToServer,
+} from './utils/persistenceVault';
 
-type TabId = 'colony' | 'quests';
-
-const TABS: { id: TabId; label: string }[] = [
+const TABS: { id: PersistedTabId; label: string }[] = [
   { id: 'colony', label: 'Колония' },
   { id: 'quests', label: 'Дейлики и Тесты' },
 ];
 
-const CUSTOM_MODEL_STORAGE_KEY = 'chronos-twin-custom-ppo-v8';
 const MAX_SIM_HISTORY_DAYS = 10;
-
-const APP_DEFAULT_CONFIG: PhysicsConfig = {
-  ...DEFAULT_PHYSICS_CONFIG,
-  morningCapMode: 'auto_db',
-  autoMorningCapRatio: 1.0,
-};
 
 function buildInitialTwinState(cfg: PhysicsConfig, dnaData: CalibratedDNA): SimState {
   const wakeHour = (dnaData.preferredSleepStartHour + dnaData.avgSleepHours) % 24;
@@ -92,33 +97,58 @@ function appendStatesToHistory(
   return keptDays.map((d) => ({ day: d, snapshots: map.get(d)! }));
 }
 
-function loadSavedCustomModel(): SerializedModel | null {
-  try {
-    const raw = window.localStorage.getItem(CUSTOM_MODEL_STORAGE_KEY);
-    if (!raw) return null;
-    const res = validateSerializedModel(JSON.parse(raw));
-    return res.ok ? res.model : null;
-  } catch {
-    return null;
-  }
-}
-
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('colony');
-  const [colonyMode, setColonyMode] = useState<ColonyMode>('sim');
-  const [dna, setDna] = useState<CalibratedDNA>(() => buildFallbackDNA());
-  const [config, setConfig] = useState<PhysicsConfig>(() => ({ ...APP_DEFAULT_CONFIG }));
+  // Rule 2: Lazy synchronous read from localStorage BEFORE first render (0ms, zero empty overwrite)
+  const initialRawLocalRef = useRef<string | null>(readRawLocalStorage());
+  const [persistedState, setPersistedState] = useState<PersistedAppState>(() =>
+    loadPersistedState(initialRawLocalRef.current)
+  );
+  const [isDualHydrated, setIsDualHydrated] = useState<boolean>(false);
+  const userMutatedBeforeHydrationRef = useRef<boolean>(false);
+  const persistedStateRef = useRef<PersistedAppState>(persistedState);
+  persistedStateRef.current = persistedState;
 
-  // Neural brains
-  const [customModel, setCustomModel] = useState<SerializedModel | null>(() => loadSavedCustomModel());
-  const [selectedBrain, setSelectedBrain] = useState<BrainPresetId>('master');
+  const updatePersistedState = useCallback(
+    (updater: (prev: PersistedAppState) => PersistedAppState) => {
+      userMutatedBeforeHydrationRef.current = true;
+      setPersistedState((prev) => {
+        const next = updater(prev);
+        return next === prev ? prev : next;
+      });
+    },
+    []
+  );
+
+  const activeTab = persistedState.activeTab;
+  const colonyMode = persistedState.colonyMode;
+  const config = persistedState.physicsConfig;
+  const customModel = persistedState.customModel;
+  const selectedBrain = persistedState.selectedBrain;
+
+  const setActiveTab = useCallback(
+    (tab: PersistedTabId) => {
+      updatePersistedState((prev) => (prev.activeTab === tab ? prev : { ...prev, activeTab: tab }));
+    },
+    [updatePersistedState]
+  );
+
+  const setColonyMode = useCallback(
+    (mode: ColonyMode) => {
+      updatePersistedState((prev) => (prev.colonyMode === mode ? prev : { ...prev, colonyMode: mode }));
+    },
+    [updatePersistedState]
+  );
+
+  const [dna, setDna] = useState<CalibratedDNA>(() => buildFallbackDNA());
 
   // Colony playback state + multi-day 96-slot snapshot history for rollback/scrubbing
   const [simState, setSimState] = useState<SimState>(() =>
-    buildInitialTwinState(APP_DEFAULT_CONFIG, buildFallbackDNA())
+    buildInitialTwinState(persistedState.physicsConfig ?? DEFAULT_APP_PHYSICS_CONFIG, buildFallbackDNA())
   );
   const [simHistoryDays, setSimHistoryDays] = useState<SimDaySnapshotEntry[]>(() =>
-    buildInitialHistoryFromState(buildInitialTwinState(APP_DEFAULT_CONFIG, buildFallbackDNA()))
+    buildInitialHistoryFromState(
+      buildInitialTwinState(persistedState.physicsConfig ?? DEFAULT_APP_PHYSICS_CONFIG, buildFallbackDNA())
+    )
   );
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [speed, setSpeed] = useState<1 | 10 | 60>(1);
@@ -135,28 +165,95 @@ export default function App() {
   const [bootstrapExperiments, setBootstrapExperiments] = useState<ExperimentsSummaryResponse | null>(null);
   const [bootstrapRealDays, setBootstrapRealDays] = useState<RealDaysSummaryResponse | null>(null);
 
-  // Shared real-day record + in-memory cache so Colony ("Мой реальный день") and Quests stay in sync
-  const [selectedRealDay, setSelectedRealDay] = useState<RealDayRecord>(() =>
-    createEmptyRealDay(getTodayDateKey())
+  // Rule 2: Asynchronous reconciliation with IndexedDB mirror on startup
+  useEffect(() => {
+    navigator.storage?.persist?.().catch(() => {});
+    let cancelled = false;
+
+    hydrateFromDualStorage(initialRawLocalRef.current)
+      .then((reconciled) => {
+        if (cancelled) return;
+        if (reconciled) {
+          if (!userMutatedBeforeHydrationRef.current) {
+            setPersistedState(reconciled);
+          } else {
+            setPersistedState((prev) => mergeHistorySafely(reconciled, prev));
+          }
+        }
+        setIsDualHydrated(true);
+      })
+      .catch(() => {
+        if (!cancelled) setIsDualHydrated(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Rule 2 & Rule 3: Write to Dual-Storage ONLY after hydration completes (or after an explicit user action)
+  useEffect(() => {
+    if (!isDualHydrated && !userMutatedBeforeHydrationRef.current) return;
+    savePersistedState(persistedState);
+  }, [persistedState, isDualHydrated]);
+
+  const selectedRealDay: RealDayRecord = useMemo(() => {
+    const dk = persistedState.selectedDateKey || getTodayDateKey();
+    return persistedState.historyByDate[dk] ?? createEmptyRealDay(dk, persistedState.wakeTimeHm);
+  }, [persistedState.historyByDate, persistedState.selectedDateKey, persistedState.wakeTimeHm]);
+
+  const handleUpdateSharedRealDay = useCallback(
+    (day: RealDayRecord, opts?: { overwrite?: boolean }) => {
+      updatePersistedState((prev) => {
+        const existing = prev.historyByDate[day.dateKey];
+        const nextDay = existing && !opts?.overwrite ? mergeRealDayRecords(existing, day) : day;
+        return {
+          ...prev,
+          selectedDateKey: day.dateKey,
+          historyByDate: {
+            ...prev.historyByDate,
+            [day.dateKey]: nextDay,
+          },
+        };
+      });
+    },
+    [updatePersistedState]
   );
-  const realDaysCacheRef = useRef<Map<string, RealDayRecord>>(new Map());
 
-  const handleUpdateSharedRealDay = useCallback((day: RealDayRecord) => {
-    realDaysCacheRef.current.set(day.dateKey, day);
-    setSelectedRealDay(day);
-  }, []);
-
-  const handleSelectRealDate = useCallback(async (dateKey: string) => {
-    const cached = realDaysCacheRef.current.get(dateKey);
-    if (cached) {
-      setSelectedRealDay(cached);
-    }
-    const res = await fetch(`/api/real-days/day/${encodeURIComponent(dateKey)}`);
-    if (!res.ok) throw new Error('Не удалось загрузить день');
-    const data = (await res.json()) as { day: RealDayRecord };
-    realDaysCacheRef.current.set(data.day.dateKey, data.day);
-    setSelectedRealDay(data.day);
-  }, []);
+  const handleSelectRealDate = useCallback(
+    async (dateKey: string) => {
+      updatePersistedState((prev) =>
+        prev.selectedDateKey === dateKey ? prev : { ...prev, selectedDateKey: dateKey }
+      );
+      try {
+        const res = await fetch(`/api/real-days/day/${encodeURIComponent(dateKey)}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as { day: RealDayRecord };
+        const hasDiskData =
+          data.day.stats.loggedSlots > 0 ||
+          (data.day.notesLog?.length ?? 0) > 0 ||
+          Boolean(data.day.wakeTimeHm) ||
+          (data.day.sleepHoursOverride !== null && data.day.sleepHoursOverride !== undefined);
+        if (hasDiskData) {
+          updatePersistedState((prev) => {
+            const existing = prev.historyByDate[data.day.dateKey];
+            const merged = existing ? mergeRealDayRecords(existing, data.day) : data.day;
+            return {
+              ...prev,
+              selectedDateKey: dateKey,
+              historyByDate: {
+                ...prev.historyByDate,
+                [dateKey]: merged,
+              },
+            };
+          });
+        }
+      } catch {
+        // Offline / Dual-Storage copy already active in UI
+      }
+    },
+    [updatePersistedState]
+  );
 
   // Single unified HTTP request on mount (/api/bootstrap): loads CSV DNA + experiments + 96-slot real days at once
   useEffect(() => {
@@ -173,31 +270,49 @@ export default function App() {
           if (payload.csvText && payload.csvText.trim().length > 0) {
             const calibrated = calibrateFromSttCsv(payload.csvText, 'stt_records_20261129_220715.csv');
             setDna(calibrated);
-            setConfig((prev) => ({
-              ...prev,
-              dailyChoresTargetHours: calibrated.dailyChoresHours,
-            }));
           }
           if (payload.experiments) {
             setBootstrapExperiments(payload.experiments);
           }
           if (payload.realDays) {
             setBootstrapRealDays(payload.realDays);
-            realDaysCacheRef.current.set(
-              payload.realDays.todayRecord.dateKey,
-              payload.realDays.todayRecord
+          }
+          if (payload.realDays || payload.experiments) {
+            setPersistedState((prev) =>
+              reconcileStateWithServerBootstrap(prev, payload.realDays, payload.experiments)
             );
-            setSelectedRealDay(payload.realDays.todayRecord);
           }
         }
       )
       .catch(() => {
-        // Fallback DNA already initialized cleanly in memory
+        // Offline Dual-Storage state already loaded cleanly
       });
     return () => {
       cancelled = true;
     };
   }, []);
+
+  // Automatic Server Project-File Healing:
+  // Once Dual-Storage hydration finishes, if localStorage/IndexedDB holds any days, slots, or notes missing on disk
+  // (e.g. after a dev-server or Cloud Run container restart), push them back into `data/real_days/*.json` automatically!
+  const didAutoServerHealRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (!isDualHydrated || !bootstrapRealDays || didAutoServerHealRef.current) return;
+    const current = persistedStateRef.current;
+    if (!needsDualStateToServerSync(current, bootstrapRealDays, bootstrapExperiments)) {
+      didAutoServerHealRef.current = true;
+      return;
+    }
+    didAutoServerHealRef.current = true;
+    void syncDualStateToServer(current).then((synced) => {
+      if (!synced) return;
+      setBootstrapExperiments(synced.experiments);
+      setBootstrapRealDays(synced.realDays);
+      setPersistedState((prev) =>
+        reconcileStateWithServerBootstrap(prev, synced.realDays, synced.experiments)
+      );
+    });
+  }, [isDualHydrated, bootstrapRealDays, bootstrapExperiments]);
 
   // Resolve active neural model for Live Advisor & warm-start fine-tuning
   const activeNeuralModel: SerializedModel = useMemo(() => {
@@ -270,13 +385,13 @@ export default function App() {
 
   const handleSelectBrain = useCallback(
     (id: BrainPresetId) => {
-      setSelectedBrain(id);
+      updatePersistedState((prev) => (prev.selectedBrain === id ? prev : { ...prev, selectedBrain: id }));
       simRngRef.current = createRng(2026);
       const initial = buildInitialTwinState(config, dna);
       setSimState(initial);
       setSimHistoryDays(buildInitialHistoryFromState(initial));
     },
-    [config, dna]
+    [config, dna, updatePersistedState]
   );
 
   // Clean up Web Worker on unmount
@@ -311,13 +426,20 @@ export default function App() {
         if (msg.type === 'PROGRESS') {
           setTrainProgress({ completed: msg.completedUpdates, total: msg.totalUpdates });
           if (msg.snapshotModel) {
-            setCustomModel(msg.snapshotModel);
-            setSelectedBrain('custom');
+            const snap = msg.snapshotModel;
+            updatePersistedState((prev) => ({
+              ...prev,
+              customModel: snap,
+              selectedBrain: 'custom',
+            }));
           }
         } else if (msg.type === 'COMPLETE') {
           setIsTraining(false);
-          setCustomModel(msg.model);
-          setSelectedBrain('custom');
+          updatePersistedState((prev) => ({
+            ...prev,
+            customModel: msg.model,
+            selectedBrain: 'custom',
+          }));
           worker.terminate();
           workerRef.current = null;
         } else if (msg.type === 'ERROR') {
@@ -349,37 +471,47 @@ export default function App() {
     [activeNeuralModel, config, dna]
   );
 
-  const handleUpdateConfig = useCallback((patch: Partial<PhysicsConfig>) => {
-    setConfig((prev) => {
-      const next = { ...prev, ...patch };
-      if (patch.morningCapMode !== undefined || patch.autoMorningCapRatio !== undefined || patch.baseWillpowerCap !== undefined) {
-        setSimState((cur) => {
-          const isComaMode = (next.morningCapMode ?? 'auto_db') === 'sim_coma';
-          const nextMacro = isComaMode ? Math.min(cur.macroWill, 18) : Math.max(cur.macroWill, 65);
-          const nextComa = isComaMode ? nextMacro < next.comaEnterThreshold : false;
-          const prevCap = Math.max(1, cur.dailyWillCap);
-          const fillRatio = Math.max(0, Math.min(1, cur.dailyWill / prevCap));
-          const nextCap = computeDailyWillCap(
-            cur.habit,
-            nextComa,
-            cur.sleepLastNightHours,
-            cur.burnout,
-            next,
-            cur.dopamineHabit,
-            nextMacro
-          );
-          return {
-            ...cur,
-            macroWill: nextMacro,
-            cnsComa: nextComa,
-            dailyWillCap: nextCap,
-            dailyWill: Number((nextCap * fillRatio).toFixed(2)),
-          };
-        });
-      }
-      return next;
-    });
-  }, []);
+  const handleUpdateConfig = useCallback(
+    (patch: Partial<PhysicsConfig>) => {
+      updatePersistedState((prev) => {
+        const nextCfg = { ...prev.physicsConfig, ...patch };
+        if (
+          patch.morningCapMode !== undefined ||
+          patch.autoMorningCapRatio !== undefined ||
+          patch.baseWillpowerCap !== undefined
+        ) {
+          setSimState((cur) => {
+            const isComaMode = (nextCfg.morningCapMode ?? 'auto_db') === 'sim_coma';
+            const nextMacro = isComaMode ? Math.min(cur.macroWill, 18) : Math.max(cur.macroWill, 65);
+            const nextComa = isComaMode ? nextMacro < nextCfg.comaEnterThreshold : false;
+            const prevCap = Math.max(1, cur.dailyWillCap);
+            const fillRatio = Math.max(0, Math.min(1, cur.dailyWill / prevCap));
+            const nextCap = computeDailyWillCap(
+              cur.habit,
+              nextComa,
+              cur.sleepLastNightHours,
+              cur.burnout,
+              nextCfg,
+              cur.dopamineHabit,
+              nextMacro
+            );
+            return {
+              ...cur,
+              macroWill: nextMacro,
+              cnsComa: nextComa,
+              dailyWillCap: nextCap,
+              dailyWill: Number((nextCap * fillRatio).toFixed(2)),
+            };
+          });
+        }
+        return {
+          ...prev,
+          physicsConfig: nextCfg,
+        };
+      });
+    },
+    [updatePersistedState]
+  );
 
   const handleUploadCsv = useCallback(
     (csvText: string, fileName: string) => {
@@ -389,34 +521,54 @@ export default function App() {
         dailyChoresTargetHours: calibrated.dailyChoresHours,
       };
       setDna(calibrated);
-      setConfig(nextCfg);
+      updatePersistedState((prev) => ({
+        ...prev,
+        physicsConfig: nextCfg,
+      }));
       simRngRef.current = createRng(2026);
       const initial = buildInitialTwinState(nextCfg, calibrated);
       setSimState(initial);
       setSimHistoryDays(buildInitialHistoryFromState(initial));
     },
-    [config]
+    [config, updatePersistedState]
   );
 
-  // Persist custom model in localStorage when trained
-  useEffect(() => {
-    try {
-      if (customModel) {
-        window.localStorage.setItem(CUSTOM_MODEL_STORAGE_KEY, JSON.stringify(customModel));
-      } else {
-        window.localStorage.removeItem(CUSTOM_MODEL_STORAGE_KEY);
-      }
-    } catch {
-      // Ignore storage quota errors
+  // Merge server index rows with Dual-Storage days so Colony & Quests always show every day even offline or right after restart
+  const combinedRealDaysList: RealDayIndexRow[] = useMemo(() => {
+    const byDate = new Map<string, RealDayIndexRow>();
+    for (const r of bootstrapRealDays?.days ?? []) {
+      byDate.set(r.dateKey, r);
     }
-  }, [customModel]);
+    for (const d of Object.values(persistedState.historyByDate)) {
+      const hasData =
+        d.stats.loggedSlots > 0 ||
+        (d.notesLog?.length ?? 0) > 0 ||
+        Boolean(d.wakeTimeHm) ||
+        (d.sleepHoursOverride !== null && d.sleepHoursOverride !== undefined);
+      if (!hasData && !byDate.has(d.dateKey)) continue;
+      byDate.set(d.dateKey, {
+        dateKey: d.dateKey,
+        updatedAt: d.updatedAt,
+        wakeTimeHm: d.wakeTimeHm,
+        sleepHoursOverride: d.sleepHoursOverride ?? null,
+        dayNote: d.dayNote,
+        notesCount: (d.notesLog ?? []).length,
+        stats: d.stats,
+      });
+    }
+    return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+  }, [bootstrapRealDays?.days, persistedState.historyByDate]);
 
-  const rollingHistory = useMemo(
-    () =>
+  const rollingHistory = useMemo(() => {
+    const localDays = Object.values(persistedState.historyByDate);
+    if (localDays.length > 0) {
+      return computeRollingHistoryFromRealDays(localDays, dna.avgSleepHours);
+    }
+    return (
       bootstrapRealDays?.rollingHistory ??
-      computeRollingHistoryFromRealDays([], dna.avgSleepHours),
-    [bootstrapRealDays?.rollingHistory, dna.avgSleepHours]
-  );
+      computeRollingHistoryFromRealDays([], dna.avgSleepHours)
+    );
+  }, [persistedState.historyByDate, bootstrapRealDays?.rollingHistory, dna.avgSleepHours]);
 
   const todayDateKey = bootstrapRealDays?.todayDateKey ?? getTodayDateKey();
 
@@ -515,7 +667,7 @@ export default function App() {
             onUploadCsv={handleUploadCsv}
             todayDateKey={todayDateKey}
             realDayRecord={selectedRealDay}
-            realDaysList={bootstrapRealDays?.days ?? []}
+            realDaysList={combinedRealDaysList}
             rollingHistory={rollingHistory}
             onSelectRealDate={handleSelectRealDate}
             onOpenQuestsTab={() => setActiveTab('quests')}
@@ -527,6 +679,8 @@ export default function App() {
             activeModel={activeNeuralModel}
             config={config}
             dna={dna}
+            persistedState={persistedState}
+            onUpdatePersistedState={updatePersistedState}
             isTraining={isTraining}
             trainProgress={trainProgress}
             initialExperiments={bootstrapExperiments}
@@ -540,9 +694,9 @@ export default function App() {
             }}
             onSyncBootstrap={(exp, rd) => {
               if (exp) setBootstrapExperiments(exp);
-              if (rd) {
-                setBootstrapRealDays(rd);
-                realDaysCacheRef.current.set(rd.todayRecord.dateKey, rd.todayRecord);
+              if (rd) setBootstrapRealDays(rd);
+              if (exp || rd) {
+                setPersistedState((prev) => reconcileStateWithServerBootstrap(prev, rd, exp));
               }
             }}
             onApplyCalibratedPhysics={handleUpdateConfig}

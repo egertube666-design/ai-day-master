@@ -9,6 +9,7 @@ import {
   Clock,
   Download,
   Eye,
+  MessageSquarePlus,
   Moon,
   Pause,
   Play,
@@ -17,6 +18,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import {
   ACTION_META,
@@ -63,14 +65,22 @@ import {
   stepEnvironment,
 } from '../sim/lifeEnv';
 import {
+  appendDayNoteToRecord,
+  applyBatchSlotsToDay,
+  BatchSlotBorgMode,
   BorgPointInput,
   computeRollingHistoryFromRealDays,
+  computeWakingOnionContext,
   createEmptyRealDay,
+  findPrecedingBorgAnchorSlot,
   getEffectiveDaySleepHours,
   hmToSlotIndex,
+  normalizeDayNotesLog,
   RealDayIndexRow,
   RealDayRecord,
   RealDaysSummaryResponse,
+  RealDaySlot,
+  removeDayNoteFromRecord,
   RollingRealHistorySummary,
   shiftDateKey,
   slotIndexToHm,
@@ -78,17 +88,32 @@ import {
 } from '../sim/realDays';
 import { MaskablePPOAgent } from '../rl/ppo';
 import { RealDayTimelineCard } from './RealDayTimelineCard';
+import {
+  buildBackupJsonString,
+  computeCountdownSecondsLeft,
+  DEFAULT_COUNTDOWN_DURATION_SEC,
+  isCountdownRunning,
+  mergeImportedBackupIntoState,
+  pauseCountdownTimer,
+  PersistedAppState,
+  PersistedHungerState,
+  resetCountdownTimer,
+  startCountdownTimer,
+  syncDualStateToServer,
+} from '../utils/persistenceVault';
 
 interface DailyQuestsViewProps {
   activeModel: SerializedModel;
   config: PhysicsConfig;
   dna: CalibratedDNA;
+  persistedState: PersistedAppState;
+  onUpdatePersistedState: (updater: (prev: PersistedAppState) => PersistedAppState) => void;
   isTraining?: boolean;
   trainProgress?: { completed: number; total: number };
   initialExperiments?: ExperimentsSummaryResponse | null;
   initialRealDays?: RealDaysSummaryResponse | null;
   sharedRealDay?: RealDayRecord;
-  onChangeSharedRealDay?: (day: RealDayRecord) => void;
+  onChangeSharedRealDay?: (day: RealDayRecord, opts?: { overwrite?: boolean }) => void;
   onSelectSharedRealDate?: (dateKey: string) => Promise<void>;
   onOpenColonyRealMode?: () => void;
   onSyncBootstrap?: (
@@ -99,12 +124,8 @@ interface DailyQuestsViewProps {
   onRetrainWithCalibratedPhysics: (patch: Partial<PhysicsConfig>) => void;
 }
 
-const FIFTEEN_MIN_SEC = 15 * 60;
-const WAKE_TIME_STORAGE_KEY = 'chronos-twin-wake-time-v3';
-const SLEEP_HOURS_STORAGE_KEY = 'chronos-twin-sleep-hours-v1';
+const FIFTEEN_MIN_SEC = DEFAULT_COUNTDOWN_DURATION_SEC;
 
-type QuickHungerState = 'fed' | 'hungry' | 'starving';
-type BatchBorgMode = 'uniform' | 'interpolate' | 'none';
 type JournalTab = 'days' | 'checkins' | 'sessions';
 
 interface GhostMark {
@@ -138,26 +159,6 @@ function defaultWakeTimeFromDna(dna: CalibratedDNA): string {
   return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 }
 
-function loadSavedWakeTime(fallbackHm: string): string {
-  try {
-    const raw = window.localStorage.getItem(WAKE_TIME_STORAGE_KEY);
-    const norm = raw ? normalizeWakeTimeHm(raw) : null;
-    return norm ?? fallbackHm;
-  } catch {
-    return fallbackHm;
-  }
-}
-
-function loadSavedSleepDuration(fallbackHours: number): string {
-  try {
-    const raw = window.localStorage.getItem(SLEEP_HOURS_STORAGE_KEY);
-    const parsed = raw ? parseSleepDurationHours(raw) : null;
-    return formatSleepDurationHm(parsed ?? fallbackHours);
-  } catch {
-    return formatSleepDurationHm(fallbackHours);
-  }
-}
-
 function formatNowHm(now: Date = new Date()): string {
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 }
@@ -174,6 +175,8 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   activeModel,
   config,
   dna,
+  persistedState,
+  onUpdatePersistedState,
   isTraining = false,
   trainProgress,
   initialExperiments = null,
@@ -193,9 +196,9 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   );
   const selectedRealDay = sharedRealDay ?? localRealDay;
   const updateSelectedRealDay = useCallback(
-    (next: RealDayRecord) => {
+    (next: RealDayRecord, opts?: { overwrite?: boolean }) => {
       setLocalRealDay(next);
-      onChangeSharedRealDay?.(next);
+      onChangeSharedRealDay?.(next, opts);
     },
     [onChangeSharedRealDay]
   );
@@ -204,11 +207,39 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   const [apiError, setApiError] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Selected slots on the 96-slot timeline (empty = live current 15m check-in mode on today)
   const [selectedSlots, setSelectedSlots] = useState<number[]>([]);
-  const [instantStampOnActionClick, setInstantStampOnActionClick] = useState<boolean>(false);
-  const [batchBorgMode, setBatchBorgMode] = useState<BatchBorgMode>('uniform');
+
+  // Persisted UI & Borg preferences (stored in Dual-Storage so reloads/restarts never reset them)
+  const instantStampOnActionClick = persistedState.instantStampOnActionClick;
+  const setInstantStampOnActionClick = useCallback(
+    (val: boolean) => {
+      onUpdatePersistedState((prev) =>
+        prev.instantStampOnActionClick === val ? prev : { ...prev, instantStampOnActionClick: val }
+      );
+    },
+    [onUpdatePersistedState]
+  );
+
+  const skipBorgRatings = persistedState.skipBorgRatings;
+  const setSkipBorgRatings = useCallback(
+    (val: boolean) => {
+      onUpdatePersistedState((prev) =>
+        prev.skipBorgRatings === val ? prev : { ...prev, skipBorgRatings: val }
+      );
+    },
+    [onUpdatePersistedState]
+  );
+
+  const batchBorgMode = persistedState.batchBorgMode;
+  const setBatchBorgMode = useCallback(
+    (mode: BatchSlotBorgMode) => {
+      onUpdatePersistedState((prev) => (prev.batchBorgMode === mode ? prev : { ...prev, batchBorgMode: mode }));
+    },
+    [onUpdatePersistedState]
+  );
 
   // Active calibration protocol (defaults to everyday Copilot D-02)
   const [selectedQuestId, setSelectedQuestId] = useState<string>('quest_ai_copilot_live');
@@ -218,35 +249,78 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   // Unified journal tab
   const [journalTab, setJournalTab] = useState<JournalTab>('days');
 
-  // 15-minute EMA countdown timer
-  const [secondsLeft, setSecondsLeft] = useState<number>(FIFTEEN_MIN_SEC);
-  const [timerRunning, setTimerRunning] = useState<boolean>(false);
+  // Rule 5 & Rule 6: Date.now()-anchored 15-minute countdown timer (zero storage writes on idle clock ticks!)
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const timerRunning = isCountdownRunning(persistedState.countdownTimer, nowMs);
+  const secondsLeft = computeCountdownSecondsLeft(persistedState.countdownTimer, nowMs);
 
   // Wake-up time (understands spaces as ':') + Sleep duration (understands spaces as ':' or decimal hours)
   const defaultHm = useMemo(() => defaultWakeTimeFromDna(dna), [dna]);
-  const [wakeTimeHm, setWakeTimeHm] = useState<string>(() => {
-    const fromDay = sharedRealDay?.wakeTimeHm ?? initialRealDays?.todayRecord.wakeTimeHm;
-    return fromDay ?? loadSavedWakeTime(defaultHm);
-  });
+  const [wakeTimeHm, setWakeTimeHm] = useState<string>(
+    () => selectedRealDay.wakeTimeHm ?? persistedState.wakeTimeHm ?? defaultHm
+  );
   const [sleepDurationInput, setSleepDurationInput] = useState<string>(() => {
-    const initialDay = sharedRealDay ?? initialRealDays?.todayRecord;
-    if (initialDay && getEffectiveDaySleepHours(initialDay) > 0) {
-      return formatSleepDurationHm(getEffectiveDaySleepHours(initialDay));
+    if (getEffectiveDaySleepHours(selectedRealDay) > 0) {
+      return formatSleepDurationHm(getEffectiveDaySleepHours(selectedRealDay));
     }
-    return loadSavedSleepDuration(dna.avgSleepHours);
+    return persistedState.sleepDurationHm ?? formatSleepDurationHm(dna.avgSleepHours);
   });
   const [manualHoursAwake, setManualHoursAwake] = useState<number | null>(null);
-  const [clockTick, setClockTick] = useState<number>(() => Date.now());
 
-  // Hunger state
-  const [hungerLevel, setHungerLevel] = useState<QuickHungerState>('fed');
+  // Hunger + Unified Action + 4 Borg CR10 sliders + Draft Note (persisted in Dual-Storage)
+  const hungerLevel = persistedState.hungerLevel;
+  const setHungerLevel = useCallback(
+    (lvl: PersistedHungerState) => {
+      onUpdatePersistedState((prev) => (prev.hungerLevel === lvl ? prev : { ...prev, hungerLevel: lvl }));
+    },
+    [onUpdatePersistedState]
+  );
 
-  // Unified Action + 4 Borg CR10 sliders (0–10 subjective scale from 100%)
-  const [actualActionId, setActualActionId] = useState<ActionId>(ActionId.PULSE_WORK);
-  const [energyBorg, setEnergyBorg] = useState<number>(6.5);
-  const [dailyWillBorg, setDailyWillBorg] = useState<number>(7.0);
-  const [burnIntensityBorg, setBurnIntensityBorg] = useState<number>(3.5);
-  const [moodBorg, setMoodBorg] = useState<number>(5.0);
+  const actualActionId = persistedState.actualActionId;
+  const setActualActionId = useCallback(
+    (actId: ActionId) => {
+      onUpdatePersistedState((prev) =>
+        prev.actualActionId === actId ? prev : { ...prev, actualActionId: actId }
+      );
+    },
+    [onUpdatePersistedState]
+  );
+
+  const energyBorg = persistedState.energyBorg;
+  const setEnergyBorg = useCallback(
+    (val: number) => {
+      onUpdatePersistedState((prev) => (prev.energyBorg === val ? prev : { ...prev, energyBorg: val }));
+    },
+    [onUpdatePersistedState]
+  );
+
+  const dailyWillBorg = persistedState.dailyWillBorg;
+  const setDailyWillBorg = useCallback(
+    (val: number) => {
+      onUpdatePersistedState((prev) =>
+        prev.dailyWillBorg === val ? prev : { ...prev, dailyWillBorg: val }
+      );
+    },
+    [onUpdatePersistedState]
+  );
+
+  const burnIntensityBorg = persistedState.burnIntensityBorg;
+  const setBurnIntensityBorg = useCallback(
+    (val: number) => {
+      onUpdatePersistedState((prev) =>
+        prev.burnIntensityBorg === val ? prev : { ...prev, burnIntensityBorg: val }
+      );
+    },
+    [onUpdatePersistedState]
+  );
+
+  const moodBorg = persistedState.moodBorg;
+  const setMoodBorg = useCallback(
+    (val: number) => {
+      onUpdatePersistedState((prev) => (prev.moodBorg === val ? prev : { ...prev, moodBorg: val }));
+    },
+    [onUpdatePersistedState]
+  );
 
   // Optional start-of-block Borg when interpolating multi-slot selection
   const [blockStartBorg, setBlockStartBorg] = useState<BorgPointInput>({
@@ -262,29 +336,38 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   const [customCravingBorg, setCustomCravingBorg] = useState<number | null>(null);
   const [macroWillKnown, setMacroWillKnown] = useState<boolean>(false);
   const [macroWillBorg, setMacroWillBorg] = useState<number>(1.5);
-  const [note, setNote] = useState<string>('');
 
-  // Keep hoursAwake accurate as minutes pass
+  const note = persistedState.draftNote;
+  const setNote = useCallback(
+    (text: string) => {
+      onUpdatePersistedState((prev) => (prev.draftNote === text ? prev : { ...prev, draftNote: text }));
+    },
+    [onUpdatePersistedState]
+  );
+
+  // Rule 5: Pure UI clock tick (1s only while countdown actively runs; 30s when paused for hoursAwake).
+  // Never mutates persistedState -> zero storage writes on idle clock ticks!
   useEffect(() => {
-    const id = window.setInterval(() => setClockTick(Date.now()), 60_000);
+    const intervalMs = timerRunning ? 1000 : 30_000;
+    const id = window.setInterval(() => setNowMs(Date.now()), intervalMs);
     return () => window.clearInterval(id);
-  }, []);
+  }, [timerRunning]);
 
-  const todayDateKey = realDaysSummary?.todayDateKey ?? getTodayDateKey(new Date(clockTick));
+  const todayDateKey = realDaysSummary?.todayDateKey ?? getTodayDateKey(new Date(nowMs));
   const yesterdayDateKey = useMemo(() => shiftDateKey(todayDateKey, -1), [todayDateKey]);
   const isViewingToday = selectedRealDay.dateKey === todayDateKey;
 
   const currentLiveSlot = useMemo(() => {
-    const now = new Date(clockTick);
+    const now = new Date(nowMs);
     return Math.max(0, Math.min(TICKS_PER_DAY - 1, Math.floor((now.getHours() * 60 + now.getMinutes()) / 15)));
-  }, [clockTick]);
+  }, [nowMs]);
 
   const hoursAwake = useMemo(
     () =>
       manualHoursAwake !== null
         ? manualHoursAwake
-        : computeHoursAwakeFromWakeTime(wakeTimeHm, new Date(clockTick)),
-    [manualHoursAwake, wakeTimeHm, clockTick]
+        : computeHoursAwakeFromWakeTime(wakeTimeHm, new Date(nowMs)),
+    [manualHoursAwake, wakeTimeHm, nowMs]
   );
 
   const parsedSleepHours = useMemo(() => {
@@ -300,17 +383,21 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       ? customCravingBorg
       : Math.min(10, Math.round((burnIntensityBorg * 0.85 + 1.0) * 2) / 2);
 
-  // Sync wakeTimeHm & sleepDurationInput whenever selectedRealDay date changes
+  // Sync wakeTimeHm & sleepDurationInput whenever selectedRealDay date or hydrated day changes
   useEffect(() => {
     setSelectedSlots([]);
     if (selectedRealDay.wakeTimeHm) {
       setWakeTimeHm(selectedRealDay.wakeTimeHm);
+    } else if (persistedState.wakeTimeHm) {
+      setWakeTimeHm(persistedState.wakeTimeHm);
     }
     const daySleep = getEffectiveDaySleepHours(selectedRealDay);
     if (daySleep > 0) {
       setSleepDurationInput(formatSleepDurationHm(daySleep));
+    } else if (persistedState.sleepDurationHm) {
+      setSleepDurationInput(persistedState.sleepDurationHm);
     }
-  }, [selectedRealDay.dateKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selectedRealDay.dateKey, selectedRealDay.wakeTimeHm, selectedRealDay.sleepHoursOverride]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadSummary = useCallback(async () => {
     setLoading(true);
@@ -324,18 +411,13 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       };
       setSummary(data.experiments);
       setRealDaysSummary(data.realDays);
-      if (selectedRealDay.dateKey === data.realDays.todayDateKey) {
-        updateSelectedRealDay(data.realDays.todayRecord);
-      }
       onSyncBootstrap?.(data.experiments, data.realDays);
     } catch {
-      setApiError('Не удалось подключиться к локальному серверу сохранения (/api/bootstrap).');
+      // Offline Dual-Storage remains active without wiping state
     } finally {
       setLoading(false);
     }
-  }, [onSyncBootstrap, selectedRealDay.dateKey, updateSelectedRealDay]);
-
-  const hydratedBootstrapRef = useRef<boolean>(Boolean(initialRealDays));
+  }, [onSyncBootstrap]);
 
   useEffect(() => {
     if (initialExperiments) {
@@ -347,25 +429,8 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   useEffect(() => {
     if (initialRealDays) {
       setRealDaysSummary(initialRealDays);
-      if (!hydratedBootstrapRef.current) {
-        hydratedBootstrapRef.current = true;
-        if (
-          !sharedRealDay &&
-          localRealDay.dateKey === initialRealDays.todayDateKey &&
-          localRealDay.stats.loggedSlots === 0
-        ) {
-          setLocalRealDay(initialRealDays.todayRecord);
-        }
-        if (initialRealDays.todayRecord.wakeTimeHm) {
-          setWakeTimeHm(initialRealDays.todayRecord.wakeTimeHm);
-        }
-        const todaySleep = getEffectiveDaySleepHours(initialRealDays.todayRecord);
-        if (todaySleep > 0) {
-          setSleepDurationInput(formatSleepDurationHm(todaySleep));
-        }
-      }
     }
-  }, [initialRealDays, sharedRealDay, localRealDay.dateKey, localRealDay.stats.loggedSlots]);
+  }, [initialRealDays]);
 
   useEffect(() => {
     if (!initialExperiments || !initialRealDays) {
@@ -378,6 +443,26 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       dateKey: string,
       patch: { wakeTimeHm?: string; sleepHoursOverride?: number | null; dayNote?: string }
     ) => {
+      // Persist immediately in Dual-Storage first so reloads/restarts never lose wake/sleep/note edits
+      const nowIso = new Date().toISOString();
+      const baseDay: RealDayRecord = {
+        ...selectedRealDay,
+        dateKey,
+        updatedAt: nowIso,
+        wakeTimeHm: patch.wakeTimeHm !== undefined ? patch.wakeTimeHm : selectedRealDay.wakeTimeHm,
+        sleepHoursOverride:
+          patch.sleepHoursOverride !== undefined
+            ? patch.sleepHoursOverride
+            : (selectedRealDay.sleepHoursOverride ?? null),
+      };
+      const optimisticDay =
+        patch.dayNote && patch.dayNote.trim()
+          ? appendDayNoteToRecord(baseDay, { text: patch.dayNote, timeHm: formatNowHm(), nowIso }).day
+          : baseDay;
+      if (dateKey === selectedRealDay.dateKey) {
+        updateSelectedRealDay(optimisticDay);
+      }
+
       try {
         const res = await fetch(`/api/real-days/day/${encodeURIComponent(dateKey)}/meta`, {
           method: 'PATCH',
@@ -405,21 +490,19 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
           return next;
         });
       } catch {
-        // Silent background meta sync
+        // Already saved safely in Dual-Storage
       }
     },
-    [selectedRealDay.dateKey, updateSelectedRealDay, onSyncBootstrap]
+    [selectedRealDay, updateSelectedRealDay, onSyncBootstrap]
   );
 
   // Wake-up time input handlers (space = ':')
   const commitWakeTime = (canonicalHm: string, syncServer = true) => {
     setWakeTimeHm(canonicalHm);
     setManualHoursAwake(null);
-    try {
-      window.localStorage.setItem(WAKE_TIME_STORAGE_KEY, canonicalHm);
-    } catch {
-      // Ignore storage errors
-    }
+    onUpdatePersistedState((prev) =>
+      prev.wakeTimeHm === canonicalHm ? prev : { ...prev, wakeTimeHm: canonicalHm }
+    );
     if (syncServer) {
       void handleSaveDayMeta(selectedRealDay.dateKey, {
         wakeTimeHm: canonicalHm,
@@ -433,11 +516,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     setManualHoursAwake(null);
     const norm = normalizeWakeTimeHm(formatted);
     if (norm && /^\d{2}:\d{2}$/.test(formatted)) {
-      try {
-        window.localStorage.setItem(WAKE_TIME_STORAGE_KEY, norm);
-      } catch {
-        // Ignore storage errors
-      }
+      onUpdatePersistedState((prev) => (prev.wakeTimeHm === norm ? prev : { ...prev, wakeTimeHm: norm }));
     }
   };
 
@@ -460,11 +539,9 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     const clamped = Math.max(0.25, Math.min(18, Number(hours.toFixed(2))));
     const formatted = formatSleepDurationHm(clamped);
     setSleepDurationInput(formatted);
-    try {
-      window.localStorage.setItem(SLEEP_HOURS_STORAGE_KEY, formatted);
-    } catch {
-      // Ignore storage errors
-    }
+    onUpdatePersistedState((prev) =>
+      prev.sleepDurationHm === formatted ? prev : { ...prev, sleepDurationHm: formatted }
+    );
     if (syncServer) {
       void handleSaveDayMeta(selectedRealDay.dateKey, {
         sleepHoursOverride: clamped,
@@ -517,6 +594,8 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       dateKey: string;
       slotIndices: number[];
       actionId: ActionId;
+      source?: 'live' | 'retroactive';
+      borgMode?: BatchSlotBorgMode;
       wakeTimeHm?: string;
       sleepHoursOverride?: number | null;
       dayNote?: string;
@@ -524,17 +603,44 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       endBorg?: BorgPointInput | null;
     }) => {
       setApiError(null);
+      // Save immediately to Dual-Storage first so even if dev-server restarts mid-flight, zero data is lost
+      const baseForDate =
+        persistedState.historyByDate[params.dateKey] ??
+        (params.dateKey === selectedRealDay.dateKey
+          ? selectedRealDay
+          : createEmptyRealDay(params.dateKey, params.wakeTimeHm ?? null));
+      const localUpdated = applyBatchSlotsToDay(baseForDate, {
+        dateKey: params.dateKey,
+        slotIndices: params.slotIndices,
+        actionId: params.actionId,
+        source: params.source ?? 'retroactive',
+        borgMode: params.borgMode,
+        wakeTimeHm: params.wakeTimeHm,
+        sleepHoursOverride: params.sleepHoursOverride,
+        dayNote: params.dayNote,
+        startBorg: params.startBorg,
+        endBorg: params.endBorg,
+      });
+      if (params.dateKey === selectedRealDay.dateKey) {
+        updateSelectedRealDay(localUpdated, { overwrite: true });
+      } else {
+        onUpdatePersistedState((prev) => ({
+          ...prev,
+          historyByDate: { ...prev.historyByDate, [params.dateKey]: localUpdated },
+        }));
+      }
+
       const res = await fetch('/api/real-days/batch-slots', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...params,
-          source: 'retroactive',
+          source: params.source ?? 'retroactive',
         }),
       });
       if (!res.ok) {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-        const msg = errBody.error || 'Не удалось сохранить слоты реального дня.';
+        const msg = errBody.error || 'Не удалось сохранить слоты на сервере (сохранено в локальную базу браузера).';
         setApiError(msg);
         throw new Error(msg);
       }
@@ -544,7 +650,12 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         rollingHistory: RollingRealHistorySummary;
       };
       if (saved.day.dateKey === selectedRealDay.dateKey) {
-        updateSelectedRealDay(saved.day);
+        updateSelectedRealDay(saved.day, { overwrite: true });
+      } else {
+        onUpdatePersistedState((prev) => ({
+          ...prev,
+          historyByDate: { ...prev.historyByDate, [saved.day.dateKey]: saved.day },
+        }));
       }
       setRealDaysSummary((prev) => {
         const next: RealDaysSummaryResponse = {
@@ -562,11 +673,18 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         onSyncBootstrap?.(null, next);
         return next;
       });
-      if (params.startBorg) {
+      if (params.startBorg || params.endBorg) {
         await loadSummary();
       }
     },
-    [selectedRealDay.dateKey, updateSelectedRealDay, onSyncBootstrap, loadSummary]
+    [
+      persistedState.historyByDate,
+      selectedRealDay,
+      updateSelectedRealDay,
+      onUpdatePersistedState,
+      onSyncBootstrap,
+      loadSummary,
+    ]
   );
 
   const handleClearRealSlots = useCallback(
@@ -588,7 +706,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
           days: RealDayIndexRow[];
           rollingHistory: RollingRealHistorySummary;
         };
-        updateSelectedRealDay(saved.day);
+        updateSelectedRealDay(saved.day, { overwrite: true });
         setSelectedSlots([]);
         setSaveFeedback(`Очищено слотов: ${slotIndices.length}`);
         setRealDaysSummary((prev) => {
@@ -608,6 +726,153 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     },
     [updateSelectedRealDay, onSyncBootstrap]
   );
+
+  // Standalone 1-click note save (without stamping timeline slots) -> saves to Dual-Storage AND data/real_days/notes_journal.jsonl
+  const handleSaveNoteOnly = async () => {
+    const trimmed = note.trim();
+    if (!trimmed) return;
+    setSaving(true);
+    setApiError(null);
+    setSaveFeedback(null);
+
+    const targetHm =
+      selectedSlots.length > 0 ? slotIndexToHm(selectedSlots[0]) : formatNowHm(new Date());
+    const targetRangeLabel =
+      selectedSlots.length >= 2 ? slotRangeToLabel(selectedSlots) : targetHm;
+
+    // Optimistic Dual-Storage write first so note is never lost
+    const optimistic = appendDayNoteToRecord(selectedRealDay, {
+      text: trimmed,
+      timeHm: targetHm,
+      slotRangeLabel: targetRangeLabel,
+      actionId: selectedSlots.length > 0 ? actualActionId : null,
+    }).day;
+    updateSelectedRealDay(optimistic, { overwrite: true });
+    setNote('');
+
+    try {
+      const res = await fetch(
+        `/api/real-days/day/${encodeURIComponent(selectedRealDay.dateKey)}/notes`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: trimmed,
+            timeHm: targetHm,
+            slotRangeLabel: targetRangeLabel,
+            actionId: selectedSlots.length > 0 ? actualActionId : null,
+          }),
+        }
+      );
+      if (res.ok) {
+        const saved = (await res.json()) as {
+          day: RealDayRecord;
+          days: RealDayIndexRow[];
+          rollingHistory: RollingRealHistorySummary;
+        };
+        updateSelectedRealDay(saved.day, { overwrite: true });
+        setRealDaysSummary((prev) => {
+          if (!prev) return prev;
+          const next = {
+            ...prev,
+            todayRecord: saved.day.dateKey === prev.todayDateKey ? saved.day : prev.todayRecord,
+            days: saved.days,
+            rollingHistory: saved.rollingHistory,
+          };
+          onSyncBootstrap?.(null, next);
+          return next;
+        });
+      }
+      setSaveFeedback(
+        `Заметка сохранена в data/real_days/${selectedRealDay.dateKey}.json и зеркало браузера.`
+      );
+    } catch {
+      setSaveFeedback(
+        'Заметка сохранена в локальную базу браузера и синхронизируется с сервером при подключении.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteDayNote = async (noteId: string) => {
+    setApiError(null);
+    const optimistic = removeDayNoteFromRecord(selectedRealDay, noteId);
+    updateSelectedRealDay(optimistic, { overwrite: true });
+    try {
+      const res = await fetch(
+        `/api/real-days/day/${encodeURIComponent(selectedRealDay.dateKey)}/notes/${encodeURIComponent(noteId)}`,
+        { method: 'DELETE' }
+      );
+      if (res.ok) {
+        const saved = (await res.json()) as {
+          day: RealDayRecord;
+          days: RealDayIndexRow[];
+          rollingHistory: RollingRealHistorySummary;
+        };
+        updateSelectedRealDay(saved.day, { overwrite: true });
+        setRealDaysSummary((prev) => {
+          if (!prev) return prev;
+          const next = {
+            ...prev,
+            todayRecord: saved.day.dateKey === prev.todayDateKey ? saved.day : prev.todayRecord,
+            days: saved.days,
+            rollingHistory: saved.rollingHistory,
+          };
+          onSyncBootstrap?.(null, next);
+          return next;
+        });
+      }
+      setSaveFeedback('Заметка удалена.');
+    } catch {
+      setSaveFeedback('Заметка удалена из локальной базы.');
+    }
+  };
+
+  // Rule 7: Manual JSON Backup Download & Non-Destructive Restore
+  const handleDownloadBackupJson = () => {
+    try {
+      const jsonStr = buildBackupJsonString(persistedState);
+      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `chronos-twin-backup-${todayDateKey}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+      setSaveFeedback('Полный бэкап (.json) сформирован и скачан.');
+    } catch {
+      setApiError('Не удалось сформировать файл бэкапа.');
+    }
+  };
+
+  const handleImportBackupFile = async (file: File) => {
+    setSaving(true);
+    setApiError(null);
+    setSaveFeedback(null);
+    try {
+      const rawText = await file.text();
+      const parsed: unknown = JSON.parse(rawText);
+      const merged = mergeImportedBackupIntoState(persistedState, parsed);
+      onUpdatePersistedState(() => merged);
+      const synced = await syncDualStateToServer(merged).catch(() => null);
+      if (synced) {
+        setSummary(synced.experiments);
+        setRealDaysSummary(synced.realDays);
+        onSyncBootstrap?.(synced.experiments, synced.realDays);
+      }
+      const totalDaysCount = Object.keys(merged.historyByDate).length;
+      setSaveFeedback(
+        `Бэкап восстановлен без потери текущих записей (дней в базе: ${totalDaysCount}).`
+      );
+    } catch {
+      setApiError('Некорректный JSON-файл бэкапа — текущие данные не изменены.');
+    } finally {
+      setSaving(false);
+    }
+  };
 
   // Stamp exact user-entered sleep duration ending at wakeTimeHm into the 96-slot grid
   const handleStampSleepUntilWake = async () => {
@@ -676,15 +941,6 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     }
   };
 
-  // 15-min countdown tick
-  useEffect(() => {
-    if (!timerRunning) return;
-    const id = window.setInterval(() => {
-      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [timerRunning]);
-
   const selectedQuest: DailyCalibrationQuest = useMemo(
     () => DAILY_CALIBRATION_QUESTS.find((q) => q.id === selectedQuestId) ?? DAILY_CALIBRATION_QUESTS[1],
     [selectedQuestId]
@@ -708,29 +964,64 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     []
   );
 
-  // Onion-skinning ghost marks from the last 3 check-ins (-15m, -30m, -45m)
+  // Context-aware onion-skinning:
+  // Hides -15m ghost marks completely on the last block of sleep, the first block right after sleep,
+  // or the very first waking reading of the day so initial daily measurements stay clean and distraction-free!
+  const onionContext = useMemo(
+    () =>
+      computeWakingOnionContext(
+        selectedRealDay,
+        selectedSlots,
+        currentLiveSlot,
+        wakeTimeHm,
+        actualActionId
+      ),
+    [selectedRealDay, selectedSlots, currentLiveSlot, wakeTimeHm, actualActionId]
+  );
+
+  const prevAutoAnchorSlot = useMemo(() => {
+    if (selectedSlots.length < 2) return null;
+    const firstIdx = Math.min(...selectedSlots);
+    return findPrecedingBorgAnchorSlot(selectedRealDay, firstIdx);
+  }, [selectedRealDay, selectedSlots]);
+
   const onionHistory = useMemo(() => {
-    const rec = summary?.recentCheckins ?? [];
-    const labels = ['−15м', '−30м', '−45м'];
+    if (onionContext.isInitialDayReading || onionContext.previousSlots.length === 0) {
+      return {
+        hasHistory: false,
+        energy: [] as GhostMark[],
+        dailyWill: [] as GhostMark[],
+        burn: [] as GhostMark[],
+        mood: [] as GhostMark[],
+        resistance: [] as GhostMark[],
+        craving: [] as GhostMark[],
+      };
+    }
+
+    const targetFirst =
+      selectedSlots.length > 0 ? Math.min(...selectedSlots) : currentLiveSlot;
     const opacities = [0.95, 0.55, 0.3];
-    const slice = rec.slice(0, 3);
-    const buildMarks = (getter: (c: ExperimentCheckin) => number): GhostMark[] =>
-      slice.map((c, i) => ({
-        label: labels[i],
-        value: getter(c),
-        opacity: opacities[i],
-      }));
+    const buildMarks = (getter: (s: RealDaySlot) => number): GhostMark[] =>
+      onionContext.previousSlots.map((s, i) => {
+        const diffMin = Math.max(15, (targetFirst - s.slot) * 15);
+        const lbl = diffMin <= 45 ? `−${diffMin}м` : s.timeHm;
+        return {
+          label: i === 0 ? '−15м' : lbl,
+          value: getter(s),
+          opacity: opacities[i] ?? 0.3,
+        };
+      });
 
     return {
-      hasHistory: slice.length > 0,
-      energy: buildMarks((c) => c.energyBorg),
-      dailyWill: buildMarks((c) => c.dailyWillBorg),
-      burn: buildMarks((c) => c.burnIntensityBorg ?? c.resistanceBorg),
-      mood: buildMarks((c) => c.moodBorg),
-      resistance: buildMarks((c) => c.resistanceBorg),
-      craving: buildMarks((c) => c.cravingBorg),
+      hasHistory: true,
+      energy: buildMarks((s) => s.energyBorg ?? 5),
+      dailyWill: buildMarks((s) => s.dailyWillBorg ?? 5),
+      burn: buildMarks((s) => s.burnBorg ?? 3),
+      mood: buildMarks((s) => s.moodBorg ?? 5),
+      resistance: buildMarks((s) => s.burnBorg ?? 3),
+      craving: buildMarks((s) => Math.min(10, Math.round(((s.burnBorg ?? 3) * 0.85 + 1.0) * 2) / 2)),
     };
-  }, [summary?.recentCheckins]);
+  }, [onionContext, selectedSlots, currentLiveSlot]);
 
   const rollingHistory: RollingRealHistorySummary = useMemo(
     () =>
@@ -873,14 +1164,22 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   ]);
 
   const handleAcceptAdvisorMove = () => {
-    setActualActionId(liveAdvisor.actionId);
-    setSecondsLeft(FIFTEEN_MIN_SEC);
-    setTimerRunning(true);
+    const now = Date.now();
+    setNowMs(now);
+    onUpdatePersistedState((prev) => ({
+      ...prev,
+      actualActionId: liveAdvisor.actionId,
+      countdownTimer: startCountdownTimer(prev.countdownTimer, now, true),
+    }));
     setSaveFeedback(`Выбран Совет Мастера: «${liveAdvisor.meta.labelRu}» · таймер 15:00 запущен.`);
   };
 
-  // Unified save for multi-slot / selected timeline slots
-  const executeBatchSave = async (actionToWrite: ActionId, slotsToWrite: number[]) => {
+  // Unified save for multi-slot / selected timeline slots (or Borg-free live slot)
+  const executeBatchSave = async (
+    actionToWrite: ActionId,
+    slotsToWrite: number[],
+    sourceOverride: 'live' | 'retroactive' = 'retroactive'
+  ) => {
     if (slotsToWrite.length === 0) return;
     const normWake = normalizeWakeTimeHm(wakeTimeHm) ?? defaultWakeTimeFromDna(dna);
     const currentEndBorg: BorgPointInput = {
@@ -890,13 +1189,18 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       moodBorg,
     };
     const isMulti = slotsToWrite.length >= 2;
+    const effectiveMode: BatchSlotBorgMode = skipBorgRatings
+      ? 'none'
+      : isMulti
+        ? batchBorgMode
+        : 'uniform';
     const startBorgPayload =
-      batchBorgMode === 'none'
+      effectiveMode === 'none'
         ? null
-        : isMulti && batchBorgMode === 'interpolate'
+        : isMulti && effectiveMode === 'interpolate'
           ? blockStartBorg
           : currentEndBorg;
-    const endBorgPayload = batchBorgMode === 'none' ? null : currentEndBorg;
+    const endBorgPayload = effectiveMode === 'none' ? null : currentEndBorg;
 
     setSaving(true);
     setApiError(null);
@@ -906,6 +1210,8 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         dateKey: selectedRealDay.dateKey,
         slotIndices: slotsToWrite,
         actionId: actionToWrite,
+        source: sourceOverride,
+        borgMode: effectiveMode,
         wakeTimeHm: normWake,
         sleepHoursOverride: parsedSleepHours,
         dayNote: note.trim() ? note.trim() : undefined,
@@ -916,8 +1222,9 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         setHungerLevel('fed');
       }
       const hours = (slotsToWrite.length * 0.25).toFixed(2);
+      const borgSuffix = skipBorgRatings ? ' · без оценок ощущений' : '';
       setSaveFeedback(
-        `Записано ${slotsToWrite.length} сл. (${hours} ч · ${ACTION_META[actionToWrite].shortRu}) в ${selectedRealDay.dateKey}.`
+        `Записано ${slotsToWrite.length} сл. (${hours} ч · ${ACTION_META[actionToWrite].shortRu}${borgSuffix}) в ${selectedRealDay.dateKey}.`
       );
       setSelectedSlots([]);
       if (note.trim()) setNote('');
@@ -934,8 +1241,9 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   };
 
   // Unified Primary Form Submit:
+  // - If skipBorgRatings is checked: saves ONLY action & time slot(s) to data/real_days/ without fake Borg numbers!
   // - If custom slots are selected on the 96-slot grid (or viewing a past day): saves batch slots to data/real_days/
-  // - Otherwise (live today mode): saves 15-min check-in to data/experiments/ AND stamps current 15-min slot in data/real_days/!
+  // - Otherwise (live today mode with Borg): saves 15-min check-in to data/experiments/ AND stamps current 15-min slot!
   const handleUnifiedSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
@@ -944,8 +1252,8 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       return;
     }
 
-    if (!isViewingToday) {
-      await executeBatchSave(actualActionId, [currentLiveSlot]);
+    if (!isViewingToday || skipBorgRatings) {
+      await executeBatchSave(actualActionId, [currentLiveSlot], isViewingToday ? 'live' : 'retroactive');
       return;
     }
 
@@ -959,8 +1267,11 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
 
       let sessionToUse = activeSession;
       if (!sessionToUse || sessionToUse.questId !== selectedQuest.id) {
-        const existingToday = summary?.sessions.find(
-          (s) => s.questId === selectedQuest.id && s.dateKey === summary.todayDateKey && s.status === 'active'
+        const existingToday = (summary?.sessions ?? persistedState.sessions).find(
+          (s) =>
+            s.questId === selectedQuest.id &&
+            s.dateKey === (summary?.todayDateKey ?? todayDateKey) &&
+            s.status === 'active'
         );
         if (existingToday) {
           sessionToUse = existingToday;
@@ -979,6 +1290,10 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
           const created = (await sessRes.json()) as { session: ExperimentSession };
           sessionToUse = created.session;
           setActiveSession(sessionToUse);
+          onUpdatePersistedState((prev) => ({
+            ...prev,
+            sessions: [created.session, ...prev.sessions.filter((x) => x.id !== created.session.id)],
+          }));
         }
       }
 
@@ -1031,10 +1346,19 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         setHungerLevel('fed');
       }
       if (saved.realDay) {
-        updateSelectedRealDay(saved.realDay);
+        updateSelectedRealDay(saved.realDay, { overwrite: true });
       }
-      setNote('');
-      setSecondsLeft(FIFTEEN_MIN_SEC);
+      const nowAfterSave = Date.now();
+      setNowMs(nowAfterSave);
+      onUpdatePersistedState((prev) => ({
+        ...prev,
+        draftNote: '',
+        countdownTimer: timerRunning
+          ? startCountdownTimer(prev.countdownTimer, nowAfterSave, true)
+          : resetCountdownTimer(FIFTEEN_MIN_SEC),
+        sessions: [saved.session, ...prev.sessions.filter((x) => x.id !== saved.session.id)],
+        checkins: [...prev.checkins.filter((x) => x.id !== saved.checkin.id), saved.checkin],
+      }));
       setSaveFeedback(
         `Слот ${slotIndexToHm(currentLiveSlot)} и замер #${saved.session.checkinCount}/${saved.session.targetCheckins} сохранены (${ACTION_META[actualActionId].shortRu}).`
       );
@@ -1052,13 +1376,21 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     setSaveFeedback(null);
     setApiError(null);
 
-    const existing = summary?.sessions.find(
-      (s) => s.questId === quest.id && s.dateKey === summary.todayDateKey && s.status === 'active'
+    const existing = (summary?.sessions ?? persistedState.sessions).find(
+      (s) =>
+        s.questId === quest.id &&
+        s.dateKey === (summary?.todayDateKey ?? todayDateKey) &&
+        s.status === 'active'
     );
     if (existing) {
+      const now = Date.now();
+      setNowMs(now);
       setActiveSession(existing);
-      setSecondsLeft(FIFTEEN_MIN_SEC);
-      setTimerRunning(true);
+      onUpdatePersistedState((prev) => ({
+        ...prev,
+        actualActionId: quest.defaultActionId,
+        countdownTimer: startCountdownTimer(prev.countdownTimer, now, true),
+      }));
       setSaveFeedback(
         `Активен модуль «${quest.code}» (${existing.checkinCount}/${existing.targetCheckins}) · таймер 15:00 запущен.`
       );
@@ -1080,9 +1412,15 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         throw new Error(errBody.error || 'Ошибка создания сессии');
       }
       const data = (await res.json()) as { session: ExperimentSession };
+      const now = Date.now();
+      setNowMs(now);
       setActiveSession(data.session);
-      setSecondsLeft(FIFTEEN_MIN_SEC);
-      setTimerRunning(true);
+      onUpdatePersistedState((prev) => ({
+        ...prev,
+        actualActionId: quest.defaultActionId,
+        countdownTimer: startCountdownTimer(prev.countdownTimer, now, true),
+        sessions: [data.session, ...prev.sessions.filter((x) => x.id !== data.session.id)],
+      }));
       setSaveFeedback(`Модуль «${quest.code}» запущен · таймер 15:00 идёт.`);
       await loadSummary();
     } catch (e) {
@@ -1092,6 +1430,11 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
 
   const handleDeleteSession = async (sessionId: string) => {
     setApiError(null);
+    onUpdatePersistedState((prev) => ({
+      ...prev,
+      sessions: prev.sessions.filter((s) => s.id !== sessionId),
+      checkins: prev.checkins.filter((c) => c.sessionId !== sessionId),
+    }));
     try {
       const res = await fetch(`/api/experiments/session/${encodeURIComponent(sessionId)}`, {
         method: 'DELETE',
@@ -1116,23 +1459,57 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   const checkinsTodayCount = summary?.checkinsTodayCount ?? 0;
   const budgetPct = Math.min(100, Math.round((calibratedHoursToday / DAILY_CALIBRATION_TARGET_HOURS) * 100));
 
+  const effectiveCheckinsList = useMemo(
+    () =>
+      summary && summary.recentCheckins.length > 0
+        ? summary.recentCheckins
+        : [...persistedState.checkins].reverse(),
+    [summary, persistedState.checkins]
+  );
+
   const chartPoints = useMemo(() => {
-    const list = summary?.recentCheckins ?? [];
-    return [...list].slice(0, 20).reverse();
-  }, [summary?.recentCheckins]);
+    return [...effectiveCheckinsList].slice(0, 20).reverse();
+  }, [effectiveCheckinsList]);
 
   const calibration = useMemo(
     () =>
       calibratePhysicsFromCheckins(
-        summary?.recentCheckins ?? [],
+        effectiveCheckinsList,
         config.baseWillpowerCap,
         config.firstChipCravingSpike
       ),
-    [summary?.recentCheckins, config.baseWillpowerCap, config.firstChipCravingSpike]
+    [effectiveCheckinsList, config.baseWillpowerCap, config.firstChipCravingSpike]
   );
 
   const moodInfo = describeMoodFrom100(borgToPct(moodBorg));
-  const daysList = realDaysSummary?.days ?? [];
+  const dayNotes = useMemo(() => normalizeDayNotesLog(selectedRealDay), [selectedRealDay]);
+  const daysList = useMemo(() => {
+    const serverRows = realDaysSummary?.days ?? [];
+    const byDate = new Map<string, RealDayIndexRow>();
+    for (const r of serverRows) byDate.set(r.dateKey, r);
+    for (const d of Object.values(persistedState.historyByDate)) {
+      const hasData =
+        d.stats.loggedSlots > 0 ||
+        (d.notesLog?.length ?? 0) > 0 ||
+        Boolean(d.dayNote) ||
+        Boolean(d.wakeTimeHm) ||
+        (d.sleepHoursOverride !== null && d.sleepHoursOverride !== undefined);
+      if (!hasData) continue;
+      const existing = byDate.get(d.dateKey);
+      if (!existing || d.stats.loggedSlots >= existing.stats.loggedSlots || (d.notesLog?.length ?? 0) > (existing.notesCount ?? 0)) {
+        byDate.set(d.dateKey, {
+          dateKey: d.dateKey,
+          updatedAt: d.updatedAt,
+          wakeTimeHm: d.wakeTimeHm,
+          sleepHoursOverride: d.sleepHoursOverride ?? null,
+          dayNote: d.dayNote,
+          notesCount: normalizeDayNotesLog(d).length,
+          stats: d.stats,
+        });
+      }
+    }
+    return Array.from(byDate.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+  }, [realDaysSummary?.days, persistedState.historyByDate]);
 
   const renderCompactQuestRow = (q: DailyCalibrationQuest) => {
     const isSelected = q.id === selectedQuest.id;
@@ -1533,12 +1910,25 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <div className="inline-flex items-center gap-1.5 bg-[#0B0F17] border border-[#1E293B] rounded-md px-2.5 py-1.5">
                   <Clock className="w-3.5 h-3.5 text-[#38BDF8]" />
-                  <span className="text-xs font-bold font-mono tabular-nums text-[#F8FAFC]">
+                  <span
+                    className="text-xs font-bold font-mono tabular-nums text-[#F8FAFC]"
+                    data-testid="countdown-timer-display"
+                  >
                     {formatTimer(secondsLeft)}
                   </span>
                   <button
                     type="button"
-                    onClick={() => setTimerRunning((r) => !r)}
+                    data-testid="countdown-toggle-btn"
+                    onClick={() => {
+                      const ts = Date.now();
+                      setNowMs(ts);
+                      onUpdatePersistedState((prev) => ({
+                        ...prev,
+                        countdownTimer: isCountdownRunning(prev.countdownTimer, ts)
+                          ? pauseCountdownTimer(prev.countdownTimer, ts)
+                          : startCountdownTimer(prev.countdownTimer, ts, false),
+                      }));
+                    }}
                     className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded bg-[#1E293B] text-[#E2E8F0] hover:bg-[#334155] transition-colors cursor-pointer whitespace-nowrap"
                   >
                     {timerRunning ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
@@ -1547,8 +1937,11 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setTimerRunning(false);
-                      setSecondsLeft(FIFTEEN_MIN_SEC);
+                      setNowMs(Date.now());
+                      onUpdatePersistedState((prev) => ({
+                        ...prev,
+                        countdownTimer: resetCountdownTimer(FIFTEEN_MIN_SEC),
+                      }));
                     }}
                     aria-label="Сбросить 15-минутный таймер"
                     className="p-0.5 text-[#94A3B8] hover:text-white transition-colors cursor-pointer"
@@ -1675,213 +2068,317 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
               </div>
             </div>
 
-            {/* Step 3: THE ONLY 4-Slider Borg Section */}
+            {/* Step 3: THE ONLY 4-Slider Borg Section (Collapsible via 'Не знаю / ХЗ' checkbox) */}
             <div className="pt-4 border-t border-[#1E293B] space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <span className="font-semibold text-[#F8FAFC]">
-                  3. Ощущения по шкале 0–10 (от своих 100%, без искусственной урезки)
-                </span>
-
-                {selectedSlots.length >= 2 ? (
-                  <div className="flex items-center gap-1 bg-[#0B0F17] p-0.5 rounded-md border border-[#1E293B]">
-                    {(
-                      [
-                        { id: 'uniform', label: 'На весь блок' },
-                        { id: 'interpolate', label: 'Начало → Конец' },
-                        { id: 'none', label: 'Без оценок' },
-                      ] as const
-                    ).map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => setBatchBorgMode(m.id)}
-                        className={`px-2 py-1 text-[11px] rounded transition-colors cursor-pointer whitespace-nowrap ${
-                          batchBorgMode === m.id
-                            ? 'bg-[#1E293B] text-white font-medium'
-                            : 'text-[#94A3B8] hover:text-white'
-                        }`}
-                      >
-                        {m.label}
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <span className="text-[11px] font-mono text-[#64748B]">
-                    {onionHistory.hasHistory ? 'белая риска = −15м' : 'шаг 0.5 · кликай метки'}
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <span className="font-semibold text-[#F8FAFC]">
+                    3. Ощущения по шкале 0–10 (от своих 100%, без искусственной урезки)
                   </span>
-                )}
+                  {!skipBorgRatings && (
+                    <span className="text-[11px] font-mono text-[#64748B]" data-testid="onion-context-status">
+                      {onionContext.isInitialDayReading
+                        ? onionContext.reasonRu
+                        : onionHistory.hasHistory
+                          ? 'белая риска = прошлый замер'
+                          : 'шаг 0.5 · кликай метки'}
+                    </span>
+                  )}
+                </div>
+
+                <label
+                  htmlFor="skip-borg-checkbox"
+                  className="inline-flex items-center gap-1.5 text-xs text-[#CBD5E1] hover:text-white cursor-pointer select-none"
+                >
+                  <input
+                    id="skip-borg-checkbox"
+                    data-testid="skip-borg-checkbox"
+                    type="checkbox"
+                    checked={skipBorgRatings}
+                    onChange={(e) => setSkipBorgRatings(e.target.checked)}
+                    className="accent-[#38BDF8] cursor-pointer"
+                  />
+                  <span>Не знаю / ХЗ — не записывать ощущения</span>
+                </label>
               </div>
 
-              {/* Optional Start-of-Block Row when >= 2 slots selected and 'interpolate' mode active */}
-              {selectedSlots.length >= 2 && batchBorgMode === 'interpolate' && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pb-2 border-b border-[#1E293B] text-xs">
-                  {(
-                    [
-                      { key: 'energyBorg', label: 'Бодр. в начале' },
-                      { key: 'dailyWillBorg', label: 'Бак в начале' },
-                      { key: 'burnBorg', label: 'Жжение в начале' },
-                      { key: 'moodBorg', label: 'Настр. в начале' },
-                    ] as const
-                  ).map((f) => (
-                    <label key={f.key} className="flex items-center justify-between gap-1.5 text-[#94A3B8]">
-                      <span className="truncate">{f.label}</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={10}
-                        step={0.5}
-                        value={blockStartBorg[f.key]}
-                        onChange={(e) => {
-                          const num = Math.max(0, Math.min(10, Math.round(Number(e.target.value) * 2) / 2));
-                          setBlockStartBorg((prev) => ({
-                            ...prev,
-                            [f.key]: Number.isFinite(num) ? num : 0,
-                          }));
-                        }}
-                        className="w-14 bg-[#0B0F17] border border-[#2A3B56] rounded px-1.5 py-1 text-right font-mono tabular-nums text-xs text-[#F8FAFC]"
-                      />
-                    </label>
-                  ))}
-                </div>
-              )}
-
-              {(selectedSlots.length < 2 || batchBorgMode !== 'none') && (
-                <div className="space-y-4">
-                  <BorgSliderField
-                    id="borg-energy"
-                    label="Бодрость"
-                    value={energyBorg}
-                    anchors={ENERGY_ANCHORS}
-                    accentColor="#6366F1"
-                    ghostMarks={onionHistory.energy}
-                    onChange={setEnergyBorg}
-                  />
-
-                  <BorgSliderField
-                    id="borg-daily-will"
-                    label="Малый бак воли"
-                    value={dailyWillBorg}
-                    anchors={DAILY_WILL_ANCHORS}
-                    accentColor="#F59E0B"
-                    ghostMarks={onionHistory.dailyWill}
-                    onChange={setDailyWillBorg}
-                  />
-
-                  <BorgSliderField
-                    id="borg-burn"
-                    label="Жжение бака / тяга в YouTube"
-                    value={burnIntensityBorg}
-                    anchors={BURN_INTENSITY_ANCHORS}
-                    accentColor={burnIntensityBorg >= 7 ? '#EF4444' : '#F97316'}
-                    ghostMarks={onionHistory.burn}
-                    onChange={setBurnIntensityBorg}
-                  />
-
-                  <BorgSliderField
-                    id="borg-mood"
-                    label={`Настроение (${moodInfo.labelRu.toLowerCase()})`}
-                    value={moodBorg}
-                    anchors={MOOD_BORG_ANCHORS}
-                    accentColor={moodInfo.color}
-                    ghostMarks={onionHistory.mood}
-                    onChange={setMoodBorg}
-                  />
-                </div>
-              )}
-
-              {/* Optional Precision Overrides (Tucked Away) */}
-              <div className="pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowAdvanced((v) => !v)}
-                  className="inline-flex items-center gap-1.5 text-xs text-[#64748B] hover:text-[#CBD5E1] transition-colors cursor-pointer"
+              {skipBorgRatings ? (
+                <p
+                  className="text-xs text-[#94A3B8] leading-snug"
+                  data-testid="borg-collapsed-notice"
                 >
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#38BDF8]" />
-                  <span>Доп. параметры (резерв ЦНС, раздельная скука/тяга)</span>
-                  {showAdvanced ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                </button>
+                  Ползунки свёрнуты: сохранится только выбранное действие и время, без записи цифр ощущений в статистику и калибровку.
+                </p>
+              ) : (
+                <>
+                  {/* Smart Multi-Slot Borg Mode Bar when >= 2 slots selected */}
+                  {selectedSlots.length >= 2 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                      <div className="flex items-center gap-1 bg-[#0B0F17] p-0.5 rounded-md border border-[#1E293B]">
+                        {(
+                          [
+                            { id: 'auto_end', label: 'К концу блока (авто)' },
+                            { id: 'interpolate', label: 'Начало → Конец' },
+                            { id: 'uniform', label: 'Ровно весь блок' },
+                          ] as const
+                        ).map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => setBatchBorgMode(m.id)}
+                            className={`px-2.5 py-1 text-[11px] rounded transition-colors cursor-pointer whitespace-nowrap ${
+                              batchBorgMode === m.id
+                                ? 'bg-[#1E293B] text-white font-medium'
+                                : 'text-[#94A3B8] hover:text-white'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
 
-                {showAdvanced && (
-                  <div className="pt-3 space-y-3">
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <BorgSliderField
-                        id="borg-resistance"
-                        label="Скука / сопротивление (отдельно)"
-                        value={resistanceBorg}
-                        anchors={STRESS_ANCHORS}
-                        accentColor="#F97316"
-                        ghostMarks={onionHistory.resistance}
-                        compact
-                        onChange={(v) => setCustomResistanceBorg(v)}
-                      />
-                      <BorgSliderField
-                        id="borg-craving"
-                        label="Тяга к YouTube (отдельно)"
-                        value={cravingBorg}
-                        anchors={STRESS_ANCHORS}
-                        accentColor="#EF4444"
-                        ghostMarks={onionHistory.craving}
-                        compact
-                        onChange={(v) => setCustomCravingBorg(v)}
-                      />
+                      <span className="text-[11px] font-mono text-[#64748B]">
+                        {batchBorgMode === 'auto_end'
+                          ? actualActionId === ActionId.SLEEP
+                            ? 'запишет оценку только в последний слот сна (пробуждение)'
+                            : prevAutoAnchorSlot
+                              ? `авто-переход от ${prevAutoAnchorSlot.timeHm} (бак ${prevAutoAnchorSlot.dailyWillBorg?.toFixed(1)}) → к концу блока`
+                              : `запишет точку в конец блока (${slotIndexToHm(Math.max(...selectedSlots))}) без ложного 0-расхода`
+                          : batchBorgMode === 'interpolate'
+                            ? 'плавная линия от начала к концу блока'
+                            : 'одинаковая цифра во все ячейки блока'}
+                      </span>
                     </div>
+                  )}
 
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      <span className="text-xs text-[#CBD5E1]">Большой месячный резерв ЦНС</span>
-                      <label className="inline-flex items-center gap-2 text-xs text-[#94A3B8] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={!macroWillKnown}
-                          onChange={(e) => setMacroWillKnown(!e.target.checked)}
-                          className="accent-[#38BDF8] cursor-pointer"
-                        />
-                        Авто-оценка симулятора
-                      </label>
+                  {/* Optional Start-of-Block Row when >= 2 slots selected and 'interpolate' mode active */}
+                  {selectedSlots.length >= 2 && batchBorgMode === 'interpolate' && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pb-2 border-b border-[#1E293B] text-xs">
+                      {(
+                        [
+                          { key: 'energyBorg', label: 'Бодр. в начале' },
+                          { key: 'dailyWillBorg', label: 'Бак в начале' },
+                          { key: 'burnBorg', label: 'Жжение в начале' },
+                          { key: 'moodBorg', label: 'Настр. в начале' },
+                        ] as const
+                      ).map((f) => (
+                        <label key={f.key} className="flex items-center justify-between gap-1.5 text-[#94A3B8]">
+                          <span className="truncate">{f.label}</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={10}
+                            step={0.5}
+                            value={blockStartBorg[f.key]}
+                            onChange={(e) => {
+                              const num = Math.max(0, Math.min(10, Math.round(Number(e.target.value) * 2) / 2));
+                              setBlockStartBorg((prev) => ({
+                                ...prev,
+                                [f.key]: Number.isFinite(num) ? num : 0,
+                              }));
+                            }}
+                            className="w-14 bg-[#0B0F17] border border-[#2A3B56] rounded px-1.5 py-1 text-right font-mono tabular-nums text-xs text-[#F8FAFC]"
+                          />
+                        </label>
+                      ))}
                     </div>
-                    {macroWillKnown && (
-                      <BorgSliderField
-                        id="borg-macro-will"
-                        label="Большой резерв ЦНС (субъективно)"
-                        value={macroWillBorg}
-                        anchors={DAILY_WILL_ANCHORS}
-                        accentColor="#10B981"
-                        compact
-                        onChange={setMacroWillBorg}
-                      />
+                  )}
+
+                  <div className="space-y-4" data-testid="borg-sliders-panel">
+                    <BorgSliderField
+                      id="borg-energy"
+                      label="Бодрость"
+                      value={energyBorg}
+                      anchors={ENERGY_ANCHORS}
+                      accentColor="#6366F1"
+                      ghostMarks={onionHistory.energy}
+                      onChange={setEnergyBorg}
+                    />
+
+                    <BorgSliderField
+                      id="borg-daily-will"
+                      label="Малый бак воли"
+                      value={dailyWillBorg}
+                      anchors={DAILY_WILL_ANCHORS}
+                      accentColor="#F59E0B"
+                      ghostMarks={onionHistory.dailyWill}
+                      onChange={setDailyWillBorg}
+                    />
+
+                    <BorgSliderField
+                      id="borg-burn"
+                      label="Жжение бака / тяга в YouTube"
+                      value={burnIntensityBorg}
+                      anchors={BURN_INTENSITY_ANCHORS}
+                      accentColor={burnIntensityBorg >= 7 ? '#EF4444' : '#F97316'}
+                      ghostMarks={onionHistory.burn}
+                      onChange={setBurnIntensityBorg}
+                    />
+
+                    <BorgSliderField
+                      id="borg-mood"
+                      label={`Настроение (${moodInfo.labelRu.toLowerCase()})`}
+                      value={moodBorg}
+                      anchors={MOOD_BORG_ANCHORS}
+                      accentColor={moodInfo.color}
+                      ghostMarks={onionHistory.mood}
+                      onChange={setMoodBorg}
+                    />
+                  </div>
+
+                  {/* Optional Precision Overrides (Tucked Away) */}
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowAdvanced((v) => !v)}
+                      className="inline-flex items-center gap-1.5 text-xs text-[#64748B] hover:text-[#CBD5E1] transition-colors cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#38BDF8]" />
+                      <span>Доп. параметры (резерв ЦНС, раздельная скука/тяга)</span>
+                      {showAdvanced ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    </button>
+
+                    {showAdvanced && (
+                      <div className="pt-3 space-y-3">
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          <BorgSliderField
+                            id="borg-resistance"
+                            label="Скука / сопротивление (отдельно)"
+                            value={resistanceBorg}
+                            anchors={STRESS_ANCHORS}
+                            accentColor="#F97316"
+                            ghostMarks={onionHistory.resistance}
+                            compact
+                            onChange={(v) => setCustomResistanceBorg(v)}
+                          />
+                          <BorgSliderField
+                            id="borg-craving"
+                            label="Тяга к YouTube (отдельно)"
+                            value={cravingBorg}
+                            anchors={STRESS_ANCHORS}
+                            accentColor="#EF4444"
+                            ghostMarks={onionHistory.craving}
+                            compact
+                            onChange={(v) => setCustomCravingBorg(v)}
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <span className="text-xs text-[#CBD5E1]">Большой месячный резерв ЦНС</span>
+                          <label className="inline-flex items-center gap-2 text-xs text-[#94A3B8] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={!macroWillKnown}
+                              onChange={(e) => setMacroWillKnown(!e.target.checked)}
+                              className="accent-[#38BDF8] cursor-pointer"
+                            />
+                            Авто-оценка симулятора
+                          </label>
+                        </div>
+                        {macroWillKnown && (
+                          <BorgSliderField
+                            id="borg-macro-will"
+                            label="Большой резерв ЦНС (субъективно)"
+                            value={macroWillBorg}
+                            anchors={DAILY_WILL_ANCHORS}
+                            accentColor="#10B981"
+                            compact
+                            onChange={setMacroWillBorg}
+                          />
+                        )}
+                      </div>
                     )}
                   </div>
-                )}
-              </div>
+                </>
+              )}
             </div>
 
-            {/* THE ONLY Note Input + THE ONLY Primary Save Button */}
-            <div className="flex flex-col sm:flex-row gap-2.5 pt-3 border-t border-[#1E293B]">
-              <input
-                id="ema-note"
-                type="text"
-                maxLength={500}
-                aria-label="Заметка к замеру или дню"
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder="Заметка (необязательно): «проснулся бодрым», «поел — отпустило»..."
-                className="flex-1 bg-[#0B0F17] border border-[#232E42] rounded-md px-3 py-2 text-xs text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none focus:border-[#38BDF8]"
-              />
+            {/* THE ONLY Note Input + Standalone Note Button + Primary Save Button */}
+            <div className="space-y-3 pt-3 border-t border-[#1E293B]">
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  id="ema-note"
+                  type="text"
+                  maxLength={500}
+                  aria-label="Заметка к замеру или дню"
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                      e.preventDefault();
+                      void handleSaveNoteOnly();
+                    }
+                  }}
+                  placeholder="Заметка (черновик автосохраняется): «проснулся бодрым», «поел — отпустило»..."
+                  className="flex-1 bg-[#0B0F17] border border-[#232E42] rounded-md px-3 py-2 text-xs text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none focus:border-[#38BDF8]"
+                />
 
-              <button
-                type="submit"
-                disabled={saving}
-                data-testid="unified-save-btn"
-                className="inline-flex items-center justify-center gap-2 px-5 py-2 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
-              >
-                <Save className="w-4 h-4" />
-                {saving
-                  ? 'Сохранение...'
-                  : selectedSlots.length > 0
-                    ? `Записать ${selectedSlots.length} сл. (${(selectedSlots.length * 0.25).toFixed(2)} ч · ${ACTION_META[actualActionId].shortRu})`
-                    : isViewingToday
-                      ? `Записать слот ${slotIndexToHm(currentLiveSlot)} · ${ACTION_META[actualActionId].shortRu}`
-                      : `Записать в ${selectedRealDay.dateKey} · ${ACTION_META[actualActionId].shortRu}`}
-              </button>
+                {note.trim().length > 0 && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    data-testid="save-note-only-btn"
+                    onClick={() => void handleSaveNoteOnly()}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#172234] border border-[#2A3B56] text-[#E2E8F0] hover:border-[#38BDF8] hover:text-white transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                  >
+                    <MessageSquarePlus className="w-3.5 h-3.5 text-[#38BDF8]" />
+                    Только заметку
+                  </button>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  data-testid="unified-save-btn"
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
+                >
+                  <Save className="w-4 h-4" />
+                  {saving
+                    ? 'Сохранение...'
+                    : selectedSlots.length > 0
+                      ? `Записать ${selectedSlots.length} сл. (${(selectedSlots.length * 0.25).toFixed(2)} ч · ${ACTION_META[actualActionId].shortRu})`
+                      : isViewingToday
+                        ? `Записать слот ${slotIndexToHm(currentLiveSlot)} · ${ACTION_META[actualActionId].shortRu}`
+                        : `Записать в ${selectedRealDay.dateKey} · ${ACTION_META[actualActionId].shortRu}`}
+                </button>
+              </div>
+
+              {/* Chronological Saved Notes Log for Selected Day (Never Overwrites Previous Notes!) */}
+              {dayNotes.length > 0 && (
+                <div className="pt-2 border-t border-[#1E293B]/70 space-y-1.5" data-testid="day-notes-list">
+                  <div className="flex items-center justify-between text-[11px] text-[#94A3B8]">
+                    <span>
+                      Сохранённые заметки за {selectedRealDay.dateKey} ({dayNotes.length})
+                    </span>
+                    <span className="font-mono text-[#64748B]">data/real_days/notes_journal.jsonl</span>
+                  </div>
+                  <ul className="divide-y divide-[#1E293B]/70">
+                    {dayNotes.map((n) => (
+                      <li key={n.id} className="py-1.5 flex items-start justify-between gap-2 text-xs">
+                        <div className="min-w-0 flex-1 leading-snug">
+                          <span className="font-mono tabular-nums text-[#38BDF8] mr-2">
+                            {n.slotRangeLabel ?? n.timeHm}
+                          </span>
+                          {n.actionId !== null && n.actionId !== undefined && ACTION_META[n.actionId] && (
+                            <span className="text-[#94A3B8] mr-1.5">
+                              {ACTION_META[n.actionId].shortRu} ·
+                            </span>
+                          )}
+                          <span className="text-[#E2E8F0] break-words">{n.text}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteDayNote(n.id)}
+                          aria-label={`Удалить заметку ${n.text}`}
+                          className="p-0.5 rounded text-[#64748B] hover:text-[#FCA5A5] transition-colors cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           </form>
         </div>
@@ -1987,15 +2484,21 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
             </div>
           </section>
 
-          {/* Card 3: SINGLE Unified Journal & Export */}
+          {/* Card 3: SINGLE Unified Journal & Manual JSON Backup/Restore */}
           <section className="bg-[#131A26] border border-[#232E42] rounded-lg p-4 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1 bg-[#0B0F17] p-0.5 rounded-md border border-[#1E293B]">
                 {(
                   [
                     { id: 'days', label: `Дни (${daysList.length})` },
-                    { id: 'checkins', label: `Замеры (${summary?.totalCheckinsAllTime ?? 0})` },
-                    { id: 'sessions', label: `Сессии (${summary?.sessions.length ?? 0})` },
+                    {
+                      id: 'checkins',
+                      label: `Замеры (${summary?.totalCheckinsAllTime ?? persistedState.checkins.length})`,
+                    },
+                    {
+                      id: 'sessions',
+                      label: `Сессии (${(summary?.sessions ?? persistedState.sessions).length})`,
+                    },
                   ] as const
                 ).map((t) => (
                   <button
@@ -2012,15 +2515,45 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                   </button>
                 ))}
               </div>
+            </div>
 
-              <a
-                href="/api/real-days/export"
-                download="chronos-real-days-stats.json"
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-[#2A3B56] text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0"
+            {/* Rule 7: Two clear manual JSON backup/restore buttons */}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                data-testid="download-backup-json-btn"
+                onClick={handleDownloadBackupJson}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#0B0F17] border border-[#2A3B56] text-[#E2E8F0] hover:border-[#38BDF8] hover:text-white transition-colors whitespace-nowrap truncate cursor-pointer"
               >
-                <Download className="w-3.5 h-3.5" />
-                JSON
-              </a>
+                <Download className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                <span className="truncate">Скачать бэкап (.json)</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={saving}
+                data-testid="restore-backup-json-btn"
+                onClick={() => backupFileInputRef.current?.click()}
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#0B0F17] border border-[#2A3B56] text-[#E2E8F0] hover:border-[#10B981] hover:text-white transition-colors whitespace-nowrap truncate cursor-pointer disabled:opacity-50"
+              >
+                <Upload className="w-3.5 h-3.5 text-[#10B981] shrink-0" />
+                <span className="truncate">Восстановить из .json</span>
+              </button>
+
+              <input
+                ref={backupFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                aria-label="Загрузить JSON-бэкап"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    void handleImportBackupFile(file);
+                  }
+                  e.target.value = '';
+                }}
+              />
             </div>
 
             {journalTab === 'days' && (
@@ -2034,15 +2567,21 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                           <th className="py-1.5 px-1.5 font-medium">Подъём</th>
                           <th className="py-1.5 px-1.5 text-right font-medium">Сон</th>
                           <th className="py-1.5 px-1.5 text-right font-medium">Раб.</th>
-                          <th className="py-1.5 pl-1.5 text-right font-medium">Пр.</th>
+                          <th className="py-1.5 px-1.5 text-right font-medium">Пр.</th>
+                          <th className="py-1.5 pl-1 text-right font-medium">Зам.</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#1E293B] font-mono tabular-nums">
                         {daysList.slice(0, 12).map((row) => {
                           const isCur = row.dateKey === selectedRealDay.dateKey;
                           const rowSleep = getEffectiveDaySleepHours(row);
+                          const nCount = row.notesCount ?? (row.dayNote ? 1 : 0);
                           return (
-                            <tr key={row.dateKey} className={isCur ? 'bg-[#172234]' : 'hover:bg-[#161F30]'}>
+                            <tr
+                              key={row.dateKey}
+                              title={row.dayNote ? row.dayNote : undefined}
+                              className={isCur ? 'bg-[#172234]' : 'hover:bg-[#161F30]'}
+                            >
                               <td className="py-1.5 pr-2 whitespace-nowrap">
                                 <button
                                   type="button"
@@ -2061,8 +2600,11 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                               <td className="py-1.5 px-1.5 text-right text-[#10B981]">
                                 {row.stats.workHours.toFixed(1)}ч
                               </td>
-                              <td className="py-1.5 pl-1.5 text-right text-[#38BDF8]">
+                              <td className="py-1.5 px-1.5 text-right text-[#38BDF8]">
                                 {row.stats.practiceHours.toFixed(1)}ч
+                              </td>
+                              <td className="py-1.5 pl-1 text-right text-[#CBD5E1]">
+                                {nCount > 0 ? nCount : '—'}
                               </td>
                             </tr>
                           );

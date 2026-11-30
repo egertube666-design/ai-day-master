@@ -1,18 +1,48 @@
 {
-  "updatedAt": "2026-11-30T12:40:00.000Z",
+  "updatedAt": "2026-11-30T14:40:24.735Z",
   "gitTracked": true,
   "storageDir": "data/real_days/",
+  "notesJournalFile": "data/real_days/notes_journal.jsonl",
   "rollingHistory": {
-    "daysWithData": 0,
-    "totalLoggedHoursAllTime": 0,
+    "daysWithData": 1,
+    "totalLoggedHoursAllTime": 10.75,
     "totalPracticeHoursAllTime": 0,
     "totalWorkHoursAllTime": 0,
-    "rollingSleepHours7d": 9.1,
+    "rollingSleepHours7d": 10.78,
     "rollingSleepDebtHours": 0,
     "rollingPracticeHours7d": 0,
     "rollingWorkHours7d": 0,
     "rollingYoutubeHours7d": 0,
     "rollingCleanDayRatio7d": 1
   },
-  "days": []
+  "days": [
+    {
+      "dateKey": "2026-11-30",
+      "updatedAt": "2026-11-30T14:40:24.734Z",
+      "wakeTimeHm": "14:26",
+      "sleepHoursOverride": 10.78,
+      "dayNote": "",
+      "notesCount": 0,
+      "stats": {
+        "loggedSlots": 43,
+        "loggedHours": 10.75,
+        "coveragePct": 45,
+        "sleepHours": 10.75,
+        "workHours": 0,
+        "rawWorkHours": 0,
+        "practiceHours": 0,
+        "rawPracticeHours": 0,
+        "mealChoresHours": 0,
+        "mealsCount": 0,
+        "cleanRestHours": 0,
+        "youtubeHours": 0,
+        "avgEnergyBorg": null,
+        "avgDailyWillBorg": null,
+        "minDailyWillBorg": null,
+        "avgBurnBorg": null,
+        "avgMoodBorg": null,
+        "cleanDay": true
+      }
+    }
+  ]
 }

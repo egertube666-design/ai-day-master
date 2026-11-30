@@ -2,31 +2,40 @@ import express from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TICKS_PER_DAY } from './src/sim/types';
+import { ActionId, NUM_ACTIONS, TICKS_PER_DAY } from './src/sim/types';
 import {
   computeDailyQuestsProgress,
   ExperimentCheckin,
   ExperimentSession,
   ExperimentsSummaryResponse,
   getTodayDateKey,
+  isValidBorgScore,
   isValidSafeId,
   normalizeWakeTimeHm,
   validateCheckinPayload,
   validateSessionPayload,
 } from './src/sim/experiments';
 import {
+  appendDayNoteToRecord,
   applyBatchSlotsToDay,
   clearSlotsOnDay,
   computeRealDayStats,
   computeRollingHistoryFromRealDays,
   createEmptyRealDay,
   extractCalibrationCheckinsFromRealDays,
+  formatDayNoteSummaryFromLog,
   hmToSlotIndex,
   isValidDateKey,
+  isValidHm24,
   isValidSleepHoursOverride,
+  mergeRealDayRecords,
+  normalizeDayNotesLog,
   RealDayIndexRow,
   RealDayRecord,
   RealDaysSummaryResponse,
+  removeDayNoteFromRecord,
+  sanitizeRealDayRecord,
+  slotIndexToHm,
   validateBatchSlotsPayload,
 } from './src/sim/realDays';
 
@@ -41,6 +50,7 @@ const DAILY_PROGRESS_FILE = path.resolve(EXPERIMENTS_BASE_DIR, 'daily_quests_pro
 
 const REAL_DAYS_DIR = path.resolve(__dirname, 'data', 'real_days');
 const REAL_DAYS_INDEX_FILE = path.resolve(REAL_DAYS_DIR, 'daily_stats_index.json');
+const REAL_DAYS_NOTES_JOURNAL_FILE = path.resolve(REAL_DAYS_DIR, 'notes_journal.jsonl');
 const ATTACHED_CSV_FILE = path.resolve(
   __dirname,
   'public',
@@ -68,6 +78,12 @@ function resolveConfinedRealDayPath(dateKey: string): string | null {
   const resolved = path.resolve(REAL_DAYS_DIR, `${dateKey}.json`);
   if (!resolved.startsWith(REAL_DAYS_DIR + path.sep)) return null;
   return resolved;
+}
+
+async function writeFileAtomic(targetPath: string, content: string): Promise<void> {
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  await fs.writeFile(tmpPath, content, 'utf-8');
+  await fs.rename(tmpPath, targetPath);
 }
 
 async function readAllSessions(): Promise<ExperimentSession[]> {
@@ -122,21 +138,9 @@ async function readRealDayOrEmpty(dateKey: string): Promise<RealDayRecord> {
   }
   try {
     const raw = await fs.readFile(fullPath, 'utf-8');
-    const parsed = JSON.parse(raw) as RealDayRecord;
-    if (parsed && isValidDateKey(parsed.dateKey) && Array.isArray(parsed.slots)) {
-      const normalizedSlots = Array.from({ length: TICKS_PER_DAY }, (_, i) => parsed.slots[i] ?? null);
-      const normWake = typeof parsed.wakeTimeHm === 'string' ? normalizeWakeTimeHm(parsed.wakeTimeHm) : null;
-      return {
-        dateKey: parsed.dateKey,
-        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-        wakeTimeHm: normWake,
-        sleepHoursOverride: isValidSleepHoursOverride(parsed.sleepHoursOverride)
-          ? Number(parsed.sleepHoursOverride.toFixed(2))
-          : null,
-        dayNote: typeof parsed.dayNote === 'string' ? parsed.dayNote.slice(0, 500) : '',
-        slots: normalizedSlots,
-        stats: computeRealDayStats(normalizedSlots),
-      };
+    const sanitized = sanitizeRealDayRecord(JSON.parse(raw));
+    if (sanitized && sanitized.dateKey === dateKey) {
+      return sanitized;
     }
   } catch {
     // Not created yet
@@ -159,6 +163,62 @@ async function readAllRealDays(): Promise<RealDayRecord[]> {
   return days;
 }
 
+function buildIndexRow(d: RealDayRecord): RealDayIndexRow {
+  const notesCount = (d.notesLog ?? []).length;
+  return {
+    dateKey: d.dateKey,
+    updatedAt: d.updatedAt,
+    wakeTimeHm: d.wakeTimeHm,
+    sleepHoursOverride: d.sleepHoursOverride ?? null,
+    dayNote: d.dayNote,
+    notesCount,
+    stats: d.stats,
+  };
+}
+
+async function rebuildIndexAndNotesJournal(allDays: RealDayRecord[]): Promise<RealDayIndexRow[]> {
+  const indexRows: RealDayIndexRow[] = allDays.map(buildIndexRow);
+  const rollingHistory = computeRollingHistoryFromRealDays(allDays);
+  await writeFileAtomic(
+    REAL_DAYS_INDEX_FILE,
+    JSON.stringify(
+      {
+        updatedAt: new Date().toISOString(),
+        gitTracked: true,
+        storageDir: 'data/real_days/',
+        notesJournalFile: 'data/real_days/notes_journal.jsonl',
+        rollingHistory,
+        days: indexRows,
+      },
+      null,
+      2
+    )
+  );
+
+  // Also persist a flat chronological JSONL journal of every user note inside git-tracked data/real_days/notes_journal.jsonl
+  const journalLines: string[] = [];
+  const chronologicalDays = [...allDays].sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+  for (const d of chronologicalDays) {
+    for (const n of normalizeDayNotesLog(d)) {
+      journalLines.push(
+        JSON.stringify({
+          dateKey: d.dateKey,
+          id: n.id,
+          timeHm: n.timeHm,
+          slotRangeLabel: n.slotRangeLabel ?? n.timeHm,
+          actionId: n.actionId ?? null,
+          text: n.text,
+          createdAt: n.createdAt,
+        })
+      );
+    }
+  }
+  const serializedNotes = journalLines.length > 0 ? `${journalLines.join('\n')}\n` : '';
+  await writeFileAtomic(REAL_DAYS_NOTES_JOURNAL_FILE, serializedNotes);
+
+  return indexRows;
+}
+
 async function saveRealDayAndRebuildIndex(record: RealDayRecord): Promise<{
   savedFile: string;
   allDays: RealDayRecord[];
@@ -169,38 +229,22 @@ async function saveRealDayAndRebuildIndex(record: RealDayRecord): Promise<{
   if (!fullPath) {
     throw new Error('Invalid dateKey path');
   }
+  const normalizedSlots = Array.from({ length: TICKS_PER_DAY }, (_, i) => record.slots[i] ?? null);
+  const notesLog = normalizeDayNotesLog({
+    ...record,
+    slots: normalizedSlots,
+  });
   const normalized: RealDayRecord = {
     ...record,
-    slots: Array.from({ length: TICKS_PER_DAY }, (_, i) => record.slots[i] ?? null),
-    stats: computeRealDayStats(record.slots),
+    notesLog,
+    dayNote: formatDayNoteSummaryFromLog(notesLog, record.dayNote),
+    slots: normalizedSlots,
+    stats: computeRealDayStats(normalizedSlots),
   };
-  await fs.writeFile(fullPath, JSON.stringify(normalized, null, 2), 'utf-8');
+  await writeFileAtomic(fullPath, JSON.stringify(normalized, null, 2));
 
   const allDays = await readAllRealDays();
-  const indexRows: RealDayIndexRow[] = allDays.map((d) => ({
-    dateKey: d.dateKey,
-    updatedAt: d.updatedAt,
-    wakeTimeHm: d.wakeTimeHm,
-    sleepHoursOverride: d.sleepHoursOverride ?? null,
-    dayNote: d.dayNote,
-    stats: d.stats,
-  }));
-  const rollingHistory = computeRollingHistoryFromRealDays(allDays);
-  await fs.writeFile(
-    REAL_DAYS_INDEX_FILE,
-    JSON.stringify(
-      {
-        updatedAt: new Date().toISOString(),
-        gitTracked: true,
-        storageDir: 'data/real_days/',
-        rollingHistory,
-        days: indexRows,
-      },
-      null,
-      2
-    ),
-    'utf-8'
-  );
+  const indexRows = await rebuildIndexAndNotesJournal(allDays);
   return {
     savedFile: `data/real_days/${record.dateKey}.json`,
     allDays,
@@ -210,36 +254,19 @@ async function saveRealDayAndRebuildIndex(record: RealDayRecord): Promise<{
 
 async function ensureRealDaysIndexSeeded(): Promise<void> {
   await ensureStorageDirs();
-  const exists = await fs
-    .access(REAL_DAYS_INDEX_FILE)
-    .then(() => true)
-    .catch(() => false);
-  if (!exists) {
+  const [indexExists, notesExists] = await Promise.all([
+    fs
+      .access(REAL_DAYS_INDEX_FILE)
+      .then(() => true)
+      .catch(() => false),
+    fs
+      .access(REAL_DAYS_NOTES_JOURNAL_FILE)
+      .then(() => true)
+      .catch(() => false),
+  ]);
+  if (!indexExists || !notesExists) {
     const allDays = await readAllRealDays();
-    const indexRows: RealDayIndexRow[] = allDays.map((d) => ({
-      dateKey: d.dateKey,
-      updatedAt: d.updatedAt,
-      wakeTimeHm: d.wakeTimeHm,
-      sleepHoursOverride: d.sleepHoursOverride ?? null,
-      dayNote: d.dayNote,
-      stats: d.stats,
-    }));
-    const rollingHistory = computeRollingHistoryFromRealDays(allDays);
-    await fs.writeFile(
-      REAL_DAYS_INDEX_FILE,
-      JSON.stringify(
-        {
-          updatedAt: new Date().toISOString(),
-          gitTracked: true,
-          storageDir: 'data/real_days/',
-          rollingHistory,
-          days: indexRows,
-        },
-        null,
-        2
-      ),
-      'utf-8'
-    );
+    await rebuildIndexAndNotesJournal(allDays);
   }
 }
 
@@ -274,14 +301,7 @@ async function buildExperimentsSummaryPayload(): Promise<ExperimentsSummaryRespo
 async function buildRealDaysSummaryPayload(): Promise<RealDaysSummaryResponse> {
   const todayDateKey = getTodayDateKey();
   const [allDays, todayRecord] = await Promise.all([readAllRealDays(), readRealDayOrEmpty(todayDateKey)]);
-  const indexRows: RealDayIndexRow[] = allDays.map((d) => ({
-    dateKey: d.dateKey,
-    updatedAt: d.updatedAt,
-    wakeTimeHm: d.wakeTimeHm,
-    sleepHoursOverride: d.sleepHoursOverride ?? null,
-    dayNote: d.dayNote,
-    stats: d.stats,
-  }));
+  const indexRows: RealDayIndexRow[] = allDays.map(buildIndexRow);
   return {
     storageDir: 'data/real_days/',
     indexFile: 'data/real_days/daily_stats_index.json',
@@ -296,7 +316,7 @@ async function buildRealDaysSummaryPayload(): Promise<RealDaysSummaryResponse> {
 async function writeDailyProgressFile(sessions: ExperimentSession[]) {
   const todayDateKey = getTodayDateKey();
   const progress = computeDailyQuestsProgress(sessions, todayDateKey);
-  await fs.writeFile(
+  await writeFileAtomic(
     DAILY_PROGRESS_FILE,
     JSON.stringify(
       {
@@ -312,8 +332,7 @@ async function writeDailyProgressFile(sessions: ExperimentSession[]) {
       },
       null,
       2
-    ),
-    'utf-8'
+    )
   );
   return { ...progress, todayDateKey };
 }
@@ -331,7 +350,7 @@ async function startServer() {
   }
 
   const app = express();
-  app.use(express.json({ limit: '100kb' }));
+  app.use(express.json({ limit: '2mb' }));
 
   // Unified single-request bootstrap endpoint: delivers CSV DNA + experiments + 96-slot real-day stats
   // in ONE HTTP request so preview proxies never hit "Rate exceeded." request-burst limits!
@@ -388,7 +407,7 @@ async function startServer() {
         checkinCount: 0,
         dateKey: check.data.dateKey,
       };
-      await fs.writeFile(sessionPath, JSON.stringify(session, null, 2), 'utf-8');
+      await writeFileAtomic(sessionPath, JSON.stringify(session, null, 2));
       const sessions = await readAllSessions();
       await writeDailyProgressFile(sessions);
       res.status(201).json({ session, file: `data/experiments/sessions/${session.id}.json` });
@@ -494,7 +513,7 @@ async function startServer() {
           dateKey: todayKey,
         };
       }
-      await fs.writeFile(sessionPath, JSON.stringify(session, null, 2), 'utf-8');
+      await writeFileAtomic(sessionPath, JSON.stringify(session, null, 2));
       const sessions = await readAllSessions();
       const progress = await writeDailyProgressFile(sessions);
 
@@ -528,7 +547,7 @@ async function startServer() {
       const allCheckins = await readAllCheckins();
       const remaining = allCheckins.filter((c) => c.sessionId !== id);
       const serialized = remaining.length > 0 ? `${remaining.map((c) => JSON.stringify(c)).join('\n')}\n` : '';
-      await fs.writeFile(CHECKINS_FILE, serialized, 'utf-8');
+      await writeFileAtomic(CHECKINS_FILE, serialized);
       const sessions = await readAllSessions();
       await writeDailyProgressFile(sessions);
       res.json({ deletedId: id, remainingCheckins: remaining.length });
@@ -650,14 +669,23 @@ async function startServer() {
 
     try {
       const existing = await readRealDayOrEmpty(dateKey);
-      const updated: RealDayRecord = {
+      const nowIso = new Date().toISOString();
+      let updated: RealDayRecord = {
         ...existing,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
         wakeTimeHm: wakeTimeHm !== undefined ? wakeTimeHm : existing.wakeTimeHm,
         sleepHoursOverride:
           sleepHoursOverride !== undefined ? sleepHoursOverride : (existing.sleepHoursOverride ?? null),
-        dayNote: dayNote !== undefined ? dayNote : existing.dayNote,
       };
+      if (dayNote && dayNote.length > 0) {
+        const now = new Date();
+        const nowHm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+        updated = appendDayNoteToRecord(updated, {
+          text: dayNote,
+          timeHm: nowHm,
+          nowIso,
+        }).day;
+      }
       const { savedFile, allDays, indexRows } = await saveRealDayAndRebuildIndex(updated);
       res.json({
         day: updated,
@@ -667,6 +695,88 @@ async function startServer() {
       });
     } catch {
       res.status(500).json({ error: 'Не удалось сохранить параметры дня.' });
+    }
+  });
+
+  // POST append a standalone timestamped note to data/real_days/YYYY-MM-DD.json + data/real_days/notes_journal.jsonl
+  app.post('/api/real-days/day/:dateKey/notes', async (req, res) => {
+    const dateKey = req.params.dateKey;
+    if (!resolveConfinedRealDayPath(dateKey)) {
+      res.status(400).json({ error: 'Некорректная дата (ожидается YYYY-MM-DD).' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawText = typeof body.text === 'string' ? body.text.trim().slice(0, 500) : '';
+    if (!rawText) {
+      res.status(400).json({ error: 'Введите текст заметки.' });
+      return;
+    }
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const fallbackHm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const normHm =
+      typeof body.timeHm === 'string' && body.timeHm.trim()
+        ? (normalizeWakeTimeHm(body.timeHm) ?? fallbackHm)
+        : fallbackHm;
+    const slotRangeLabel =
+      typeof body.slotRangeLabel === 'string' && body.slotRangeLabel.trim()
+        ? body.slotRangeLabel.trim().slice(0, 32)
+        : normHm;
+    const actionId =
+      typeof body.actionId === 'number' &&
+      Number.isInteger(body.actionId) &&
+      body.actionId >= 0 &&
+      body.actionId < NUM_ACTIONS
+        ? (body.actionId as ActionId)
+        : null;
+
+    try {
+      const existing = await readRealDayOrEmpty(dateKey);
+      const { day: updated, entry } = appendDayNoteToRecord(existing, {
+        text: rawText,
+        timeHm: isValidHm24(normHm) ? normHm : slotIndexToHm(0),
+        slotRangeLabel,
+        actionId,
+        nowIso,
+      });
+      const { savedFile, allDays, indexRows } = await saveRealDayAndRebuildIndex(updated);
+      res.status(201).json({
+        day: updated,
+        entry,
+        savedFile,
+        notesJournalFile: 'data/real_days/notes_journal.jsonl',
+        days: indexRows,
+        rollingHistory: computeRollingHistoryFromRealDays(allDays),
+      });
+    } catch {
+      res.status(500).json({ error: 'Не удалось сохранить заметку в проект.' });
+    }
+  });
+
+  // DELETE a specific note from a day's notesLog
+  app.delete('/api/real-days/day/:dateKey/notes/:noteId', async (req, res) => {
+    const dateKey = req.params.dateKey;
+    const noteId = req.params.noteId;
+    if (!resolveConfinedRealDayPath(dateKey)) {
+      res.status(400).json({ error: 'Некорректная дата (ожидается YYYY-MM-DD).' });
+      return;
+    }
+    if (typeof noteId !== 'string' || !noteId.trim() || noteId.length > 80) {
+      res.status(400).json({ error: 'Некорректный идентификатор заметки.' });
+      return;
+    }
+    try {
+      const existing = await readRealDayOrEmpty(dateKey);
+      const updated = removeDayNoteFromRecord(existing, noteId.trim());
+      const { savedFile, allDays, indexRows } = await saveRealDayAndRebuildIndex(updated);
+      res.json({
+        day: updated,
+        savedFile,
+        days: indexRows,
+        rollingHistory: computeRollingHistoryFromRealDays(allDays),
+      });
+    } catch {
+      res.status(500).json({ error: 'Не удалось удалить заметку.' });
     }
   });
 
@@ -705,6 +815,190 @@ async function startServer() {
     }
   });
 
+  // Crash-Proof Persistence Sync & JSON Import Route:
+  // Non-destructively merges browser localStorage vault (or imported JSON backup) back into git-tracked project files
+  // (`data/real_days/*.json`, `daily_stats_index.json`, `notes_journal.jsonl`, `data/experiments/*`) whenever a preview VM restarts!
+  app.post('/api/persistence/sync', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawDays = Array.isArray(body.days)
+      ? body.days.slice(0, 400)
+      : Array.isArray(body.realDays)
+        ? body.realDays.slice(0, 400)
+        : [];
+    const rawSessions = Array.isArray(body.sessions) ? body.sessions.slice(0, 500) : [];
+    const rawCheckins = Array.isArray(body.checkins) ? body.checkins.slice(0, 5000) : [];
+
+    try {
+      await ensureStorageDirs();
+      let syncedDaysCount = 0;
+      for (const item of rawDays) {
+        const incoming = sanitizeRealDayRecord(item);
+        if (!incoming) continue;
+        const fullPath = resolveConfinedRealDayPath(incoming.dateKey);
+        if (!fullPath) continue;
+
+        const hasMeaningfulData =
+          incoming.stats.loggedSlots > 0 ||
+          (incoming.notesLog?.length ?? 0) > 0 ||
+          Boolean(incoming.dayNote) ||
+          Boolean(incoming.wakeTimeHm) ||
+          (incoming.sleepHoursOverride !== null && incoming.sleepHoursOverride !== undefined);
+        if (!hasMeaningfulData) continue;
+
+        const diskDay = await readRealDayOrEmpty(incoming.dateKey);
+        const merged = mergeRealDayRecords(diskDay, incoming);
+        await writeFileAtomic(fullPath, JSON.stringify(merged, null, 2));
+        syncedDaysCount++;
+      }
+
+      let syncedSessionsCount = 0;
+      for (const sRaw of rawSessions) {
+        if (!sRaw || typeof sRaw !== 'object') continue;
+        const sObj = sRaw as Record<string, unknown>;
+        if (!isValidSafeId(sObj.id) || !isValidSafeId(sObj.questId) || !isValidDateKey(sObj.dateKey)) continue;
+        const sessionPath = resolveConfinedSessionPath(sObj.id);
+        if (!sessionPath) continue;
+
+        let existingSession: ExperimentSession | null = null;
+        try {
+          existingSession = JSON.parse(await fs.readFile(sessionPath, 'utf-8')) as ExperimentSession;
+        } catch {
+          existingSession = null;
+        }
+        const incomingCount =
+          typeof sObj.checkinCount === 'number' && Number.isInteger(sObj.checkinCount) && sObj.checkinCount >= 0
+            ? Math.min(200, sObj.checkinCount)
+            : 0;
+        const targetCount =
+          typeof sObj.targetCheckins === 'number' && Number.isInteger(sObj.targetCheckins) && sObj.targetCheckins >= 1
+            ? Math.min(96, sObj.targetCheckins)
+            : 8;
+
+        if (!existingSession || incomingCount > (existingSession.checkinCount || 0)) {
+          const mergedSession: ExperimentSession = {
+            id: sObj.id,
+            questId: sObj.questId,
+            title: typeof sObj.title === 'string' && sObj.title.trim() ? sObj.title.trim().slice(0, 120) : sObj.questId,
+            startedAt:
+              typeof sObj.startedAt === 'string' && sObj.startedAt.trim()
+                ? sObj.startedAt.trim().slice(0, 40)
+                : new Date().toISOString(),
+            updatedAt:
+              typeof sObj.updatedAt === 'string' && sObj.updatedAt.trim()
+                ? sObj.updatedAt.trim().slice(0, 40)
+                : new Date().toISOString(),
+            status: sObj.status === 'completed' || incomingCount >= targetCount ? 'completed' : 'active',
+            targetCheckins: targetCount,
+            checkinCount: Math.max(incomingCount, existingSession?.checkinCount ?? 0),
+            dateKey: sObj.dateKey,
+          };
+          await writeFileAtomic(sessionPath, JSON.stringify(mergedSession, null, 2));
+          syncedSessionsCount++;
+        }
+      }
+
+      let syncedCheckinsCount = 0;
+      if (rawCheckins.length > 0) {
+        const diskCheckins = await readAllCheckins();
+        const byId = new Map<string, ExperimentCheckin>();
+        for (const c of diskCheckins) {
+          if (c && typeof c.id === 'string') byId.set(c.id, c);
+        }
+        for (const cRaw of rawCheckins) {
+          if (!cRaw || typeof cRaw !== 'object') continue;
+          const cObj = cRaw as Record<string, unknown>;
+          if (
+            typeof cObj.id !== 'string' ||
+            !isValidSafeId(cObj.id) ||
+            byId.has(cObj.id) ||
+            !isValidSafeId(cObj.sessionId) ||
+            !isValidSafeId(cObj.questId) ||
+            typeof cObj.actualActionId !== 'number' ||
+            !Number.isInteger(cObj.actualActionId) ||
+            cObj.actualActionId < 0 ||
+            cObj.actualActionId >= NUM_ACTIONS ||
+            !isValidBorgScore(cObj.energyBorg) ||
+            !isValidBorgScore(cObj.dailyWillBorg) ||
+            !isValidBorgScore(cObj.moodBorg) ||
+            !isValidBorgScore(cObj.resistanceBorg) ||
+            !isValidBorgScore(cObj.cravingBorg)
+          ) {
+            continue;
+          }
+          const sanitizedCheckin: ExperimentCheckin = {
+            id: cObj.id,
+            sessionId: cObj.sessionId,
+            questId: cObj.questId,
+            timestamp:
+              typeof cObj.timestamp === 'string' && cObj.timestamp.trim()
+                ? cObj.timestamp.trim().slice(0, 40)
+                : new Date().toISOString(),
+            elapsedMinutes:
+              typeof cObj.elapsedMinutes === 'number' && Number.isFinite(cObj.elapsedMinutes)
+                ? Math.max(0, Math.min(24 * 60, Math.round(cObj.elapsedMinutes)))
+                : 0,
+            actualActionId: cObj.actualActionId as ActionId,
+            aiRecommendedActionId:
+              typeof cObj.aiRecommendedActionId === 'number' &&
+              Number.isInteger(cObj.aiRecommendedActionId) &&
+              cObj.aiRecommendedActionId >= 0 &&
+              cObj.aiRecommendedActionId < NUM_ACTIONS
+                ? (cObj.aiRecommendedActionId as ActionId)
+                : null,
+            followedAi: typeof cObj.followedAi === 'boolean' ? cObj.followedAi : null,
+            energyBorg: cObj.energyBorg,
+            dailyWillBorg: cObj.dailyWillBorg,
+            macroWillKnown: Boolean(cObj.macroWillKnown),
+            macroWillBorg: isValidBorgScore(cObj.macroWillBorg) ? cObj.macroWillBorg : null,
+            moodBorg: cObj.moodBorg,
+            resistanceBorg: cObj.resistanceBorg,
+            cravingBorg: cObj.cravingBorg,
+            burnIntensityBorg: isValidBorgScore(cObj.burnIntensityBorg)
+              ? cObj.burnIntensityBorg
+              : cObj.resistanceBorg,
+            workDoneTodayHours:
+              typeof cObj.workDoneTodayHours === 'number' && Number.isFinite(cObj.workDoneTodayHours)
+                ? Math.max(0, Math.min(24, Number(cObj.workDoneTodayHours.toFixed(2))))
+                : 0,
+            practiceDoneTodayHours:
+              typeof cObj.practiceDoneTodayHours === 'number' && Number.isFinite(cObj.practiceDoneTodayHours)
+                ? Math.max(0, Math.min(24, Number(cObj.practiceDoneTodayHours.toFixed(2))))
+                : 0,
+            note: typeof cObj.note === 'string' ? cObj.note.trim().slice(0, 500) : '',
+          };
+          byId.set(sanitizedCheckin.id, sanitizedCheckin);
+          syncedCheckinsCount++;
+        }
+        if (syncedCheckinsCount > 0) {
+          const sortedCheckins = Array.from(byId.values()).sort((a, b) =>
+            a.timestamp.localeCompare(b.timestamp)
+          );
+          await writeFileAtomic(
+            CHECKINS_FILE,
+            sortedCheckins.length > 0 ? `${sortedCheckins.map((c) => JSON.stringify(c)).join('\n')}\n` : ''
+          );
+        }
+      }
+
+      const allDays = await readAllRealDays();
+      await rebuildIndexAndNotesJournal(allDays);
+      const [experiments, realDays] = await Promise.all([
+        buildExperimentsSummaryPayload(),
+        buildRealDaysSummaryPayload(),
+      ]);
+
+      res.json({
+        syncedDaysCount,
+        syncedSessionsCount,
+        syncedCheckinsCount,
+        experiments,
+        realDays,
+      });
+    } catch {
+      res.status(500).json({ error: 'Не удалось синхронизировать резервную копию в файлы проекта.' });
+    }
+  });
+
   app.get('/api/real-days/export', async (_req, res) => {
     try {
       const [realDays, sessions, checkins] = await Promise.all([
@@ -716,6 +1010,7 @@ async function startServer() {
       res.json({
         exportedAt: new Date().toISOString(),
         storageDir: 'data/real_days/',
+        notesJournalFile: 'data/real_days/notes_journal.jsonl',
         gitTracked: true,
         rollingHistory: computeRollingHistoryFromRealDays(realDays),
         realDays,
