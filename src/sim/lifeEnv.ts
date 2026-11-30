@@ -52,6 +52,33 @@ export function actionToLogCategory(action: ActionId): LogCategory {
   }
 }
 
+export function computeHabitFromPracticeHours(
+  totalPracticeHours: number,
+  config: PhysicsConfig = DEFAULT_PHYSICS_CONFIG
+): number {
+  const fullHours = Math.max(100, config.habitFullHours ?? 1700);
+  return clamp(Math.max(0, totalPracticeHours) / fullHours, 0, 1);
+}
+
+/**
+ * Continuous practice ease coefficient:
+ * Smoothly scales on every fraction of a percent of habit:
+ * - 0.00% habit (0 h)    -> 1.000x
+ * - 2.05% habit (34.8 h) -> 1.041x
+ * - 15.47% habit (263 h) -> 1.309x
+ * - 25.00% habit (425 h) -> 1.500x
+ * - 50.00% habit (850 h) -> 2.000x
+ * - 100.0% habit (1700h) -> 3.000x easier
+ */
+export function computePracticeEaseFactor(
+  habit: number,
+  config: PhysicsConfig = DEFAULT_PHYSICS_CONFIG
+): number {
+  const h = clamp(habit, 0, 1);
+  const maxEase = Math.max(1.0, config.maxPracticeEaseFactor ?? 3.0);
+  return 1 + h * (maxEase - 1);
+}
+
 export function computeRestedDailyWillCap(
   habit: number,
   config: PhysicsConfig,
@@ -219,7 +246,12 @@ export function createInitialState(
     preFillMorningSleep?: { bedHour: number; sleepHours: number };
   }
 ): SimState {
-  const initialHabit = options?.initialHabit ?? 0.08;
+  const initialPracticeHours = options?.initialPracticeHours ?? 34.82;
+  const initialHabit = clamp(
+    options?.initialHabit ?? computeHabitFromPracticeHours(initialPracticeHours, config),
+    0,
+    1
+  );
   const initialDopamineHabit = options?.initialDopamineHabit ?? 0.88;
   // User's real current state (Nov 29): CNS reserve depleted near zero (12% -> CNS Coma active!)
   const initialMacroWill = options?.initialMacroWill ?? 12;
@@ -295,7 +327,7 @@ export function createInitialState(
     sleepCurrentBlockHours: 0,
     obligationDebt: 0,
     choresDebt: 0,
-    totalPracticeHours: options?.initialPracticeHours ?? 34.82,
+    totalPracticeHours: initialPracticeHours,
     streakDays: 0,
     bestStreakDays: 3,
     streakShields: 1,
@@ -616,7 +648,8 @@ export function stepEnvironment(
   const transitionMult = isSwitch ? (dna.transitionFriction[prevCat]?.[nextCat] ?? 1.0) : 1.0;
 
   const focusEff = computeFocusEfficiency(s, effectiveAction, config);
-  const habitDiscount = 1 - s.habit * 0.48; // Max -48% willpower cost at peak Habit (never free)
+  const practiceEase = computePracticeEaseFactor(s.habit, config); // Continuous 1.0x -> 3.0x ease across 0..1700h
+  const habitDiscount = 1 / practiceEase; // 1.000 at 0%, 0.667 at 25%, 0.500 at 50%, 0.333 at 100% (never zero!)
   const dopamineDrag = 1 + s.dopamineHabit * 0.55; // Strong YouTube habit adds up to +55% resistance & willpower tax
   const moodDrag = s.mood < 30 ? 1 + ((30 - s.mood) / 30) * 0.7 : 1.0; // Acute anger/sadness makes practice much harder!
   const moodCeiling = computeMoodCeiling(s.habit, s.dopamineHabit, s.totalPracticeHours, config.goalHours);
@@ -787,11 +820,18 @@ export function stepEnvironment(
       // 10s practice / 20s shallow work piggyback — strictly capped by remaining daily work!
       s.energy = clamp(s.energy - 1.65, 0, 100);
       const pulseDrag = 1 + s.dopamineHabit * 0.22;
-      const willCost = ((isSwitch ? 1.45 * transitionMult : 0.72) * config.pulseWillCostFactor + 0.2) * pulseDrag;
+      const pulseHabitEase = 1 + clamp(s.habit, 0, 1) * 0.35;
+      const willCost =
+        (((isSwitch ? 1.45 * transitionMult : 0.72) * config.pulseWillCostFactor) / pulseHabitEase + 0.2) *
+        pulseDrag;
       const { overdraft } = drainWillpower(s, willCost, config);
 
       const habituationStress = s.pulseFreshness < 0.35 ? 2.1 : 1.0;
-      s.resistance = clamp(s.resistance + 1.55 * habituationStress * pulseDrag * sleepStressMult * vuln, 0, 100);
+      s.resistance = clamp(
+        s.resistance + (1.55 * habituationStress * pulseDrag * sleepStressMult * vuln) / pulseHabitEase,
+        0,
+        100
+      );
       s.craving = clamp(s.craving + 1.05 * vuln, 0, 100);
 
       const remainingWork = Math.max(0, config.dailyWorkTargetHours - s.workTodayHours);
@@ -919,6 +959,21 @@ export function stepEnvironment(
       reward -= 0.45;
       break;
     }
+  }
+
+  // Continuous fractional habit growth on every 15-min slot of practice (100% habit at 1,700h = +0.0147% per 0.25h)
+  if (practiceGained > 0) {
+    const habitFullHours = Math.max(100, config.habitFullHours ?? 1700);
+    const masteryCeiling = computeHabitFromPracticeHours(s.totalPracticeHours, config);
+    const baseDelta = practiceGained / habitFullHours;
+    const dopaMod = 1 - s.dopamineHabit * 0.15;
+    // If rusty from missed weeks (s.habit < masteryCeiling), active practice gently warms back up toward cumulative hours
+    const rustWarmup =
+      s.habit < masteryCeiling
+        ? (masteryCeiling - s.habit) * 0.04 * clamp(practiceGained / 0.25, 0.1, 1.5)
+        : 0;
+    const upperBound = Math.max(s.habit, masteryCeiling);
+    s.habit = clamp(Math.min(upperBound, s.habit + baseDelta * dopaMod + rustWarmup), 0, 1);
   }
 
   // Record in today's 96-slot timeline
@@ -1071,10 +1126,11 @@ export function stepEnvironment(
       reward += 2.5;
     }
 
-    // 4. Adaptive daily practice norm (gentler while weaning off YouTube habit, scales up once detoxed!)
+    // 4. Adaptive daily practice norm & streak tracking (habit itself grows continuously per practiced hour toward 1,700h!)
     const adaptiveDailyNorm = s.cnsComa
       ? 0.4
       : clamp(0.65 + s.habit * 1.8 - s.dopamineHabit * 0.25, 0.45, 2.5);
+    const masteryCeiling = computeHabitFromPracticeHours(s.totalPracticeHours, config);
     if (s.practiceTodayHours >= adaptiveDailyNorm) {
       s.streakDays++;
       s.bestStreakDays = Math.max(s.bestStreakDays, s.streakDays);
@@ -1082,18 +1138,17 @@ export function stepEnvironment(
       if (s.streakDays % 7 === 0 && s.streakShields < 3) {
         s.streakShields++;
       }
-      // Practice habit grows slower while strong YouTube habit competes for dopamine pathways
-      const habitGain = (s.breaksToday === 0 ? 0.022 : 0.01) * (1 - s.dopamineHabit * 0.45);
-      s.habit = clamp(s.habit + habitGain * (1 - s.habit * 0.45), 0, 1);
       reward += 2.2 + Math.min(2.5, s.streakDays * 0.12);
     } else if (s.practiceTodayHours >= 0.3 && s.streakShields > 0) {
-      // Streak Shield absorbs a bad day!
+      // Streak Shield absorbs a light day without losing streak
       s.streakShields--;
-      s.habit = clamp(s.habit + 0.004, 0, 1);
     } else {
       s.streakDays = 0;
-      const decay = 1 - Math.pow(0.5, 1 / Math.max(5, config.habitHalfLifeDays));
-      s.habit = clamp(s.habit * (1 - decay), 0, 1);
+      if (s.practiceTodayHours < 0.15) {
+        // Gentle rust on zero-practice days, never erasing deep cumulative mastery below 75% of earned hours
+        const decay = 1 - Math.pow(0.5, 1 / Math.max(14, config.habitHalfLifeDays * 3));
+        s.habit = clamp(Math.max(masteryCeiling * 0.75, s.habit * (1 - decay)), 0, 1);
+      }
     }
 
     // 4b. YouTube / Cheap Dopamine Habit Detox (takes ~35 clean days to wean off from 88% -> <5%)

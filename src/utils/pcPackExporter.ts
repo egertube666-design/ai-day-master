@@ -75,8 +75,9 @@ class LifeTwinEnv:
         self.tick = int(round(start_h * 4.0)) % TICKS_PER_DAY
         roll = self.rng.random() if randomize_regime else 0.0
         base_dopa = float(self.dna.get("initialDopamineHabit", 0.88))
+        habit_full = max(100.0, float(self.cfg.get("habitFullHours", 1700.0)))
         if roll < 0.3:
-            self.habit = 0.05 + self.rng.random() * 0.12 if randomize_regime else 0.08
+            self.habit = (0.02 + self.rng.random() * 0.12) if randomize_regime else clamp(34.82 / habit_full, 0.0, 1.0)
             self.dopamine_habit = clamp(max(0.60, base_dopa - 0.14 + self.rng.random() * 0.18), 0.0, 0.95) if randomize_regime else base_dopa
             self.macro_will = (8.0 + self.rng.random() * 14.0) if randomize_regime else 12.0
         elif roll < 0.55:
@@ -111,7 +112,7 @@ class LifeTwinEnv:
         self.daily_will = self.daily_cap
         self.resistance = 10.0
         self.craving = clamp(8.0 + self.dopamine_habit * 30.0, 8.0, 55.0)
-        self.total_practice = 34.82
+        self.total_practice = max(34.82, self.habit * habit_full) if randomize_regime else 34.82
         self.mood = (10.0 + self.rng.random() * 18.0) if (randomize_regime and self.rng.random() < 0.25) else self._compute_baseline_mood()
         self.pulse_freshness = 1.0
         self.work_today = 0.0
@@ -357,7 +358,9 @@ class LifeTwinEnv:
         next_cat = ACTION_TO_CAT[eff_action]
         trans_m = self.dna["transitionFriction"].get(prev_cat, {}).get(next_cat, 1.0) if is_switch else 1.0
         focus_eff = self._focus_eff(eff_action)
-        habit_disc = 1.0 - self.habit * 0.48
+        max_ease = max(1.0, float(self.cfg.get("maxPracticeEaseFactor", 3.0)))
+        practice_ease = 1.0 + clamp(self.habit, 0.0, 1.0) * (max_ease - 1.0)
+        habit_disc = 1.0 / practice_ease
         dopa_drag = 1.0 + self.dopamine_habit * 0.55
         mood_drag = (1.0 + ((30.0 - self.mood) / 30.0) * 0.70) if self.mood < 30.0 else 1.0
         mood_ceil = self._compute_mood_ceiling()
@@ -462,10 +465,11 @@ class LifeTwinEnv:
         elif eff_action == PULSE_WORK:
             self.energy = clamp(self.energy - 1.65, 0.0, 100.0)
             p_drag = 1.0 + self.dopamine_habit * 0.22
-            cost = ((1.45 * trans_m if is_switch else 0.72) * self.cfg["pulseWillCostFactor"] + 0.20) * p_drag
+            p_ease = 1.0 + clamp(self.habit, 0.0, 1.0) * 0.35
+            cost = (((1.45 * trans_m if is_switch else 0.72) * self.cfg["pulseWillCostFactor"]) / p_ease + 0.20) * p_drag
             od = self._drain_will(cost)
             hab_s = 2.1 if self.pulse_freshness < 0.35 else 1.0
-            self.resistance = clamp(self.resistance + 1.55 * hab_s * p_drag * sleep_stress * vuln, 0.0, 100.0)
+            self.resistance = clamp(self.resistance + (1.55 * hab_s * p_drag * sleep_stress * vuln) / p_ease, 0.0, 100.0)
             self.craving = clamp(self.craving + 1.05 * vuln, 0.0, 100.0)
             rem_w = max(0.0, self.cfg["dailyWorkTargetHours"] - self.work_today)
             raw_w = 0.25 * self.cfg["pulseWorkRate"] * clamp(focus_eff + 0.1, 0.35, 1.05)
@@ -543,6 +547,15 @@ class LifeTwinEnv:
                 self.break_ticks = 2 + int(self.rng.random() * 3)
                 self.breaks_today += 1
             reward -= 0.45
+
+        if practice_g > 0.0:
+            habit_full = max(100.0, float(self.cfg.get("habitFullHours", 1700.0)))
+            mastery_ceil = clamp(max(0.0, self.total_practice) / habit_full, 0.0, 1.0)
+            base_delta = practice_g / habit_full
+            dopa_mod = 1.0 - self.dopamine_habit * 0.15
+            rust_w = (mastery_ceil - self.habit) * 0.04 * clamp(practice_g / 0.25, 0.1, 1.5) if self.habit < mastery_ceil else 0.0
+            upper_b = max(self.habit, mastery_ceil)
+            self.habit = clamp(min(upper_b, self.habit + base_delta * dopa_mod + rust_w), 0.0, 1.0)
 
         if break_trig == "MINOR": reward -= 1.6
         elif break_trig == "MAJOR": reward -= 4.2
@@ -633,20 +646,20 @@ class LifeTwinEnv:
                 reward += 2.5
 
             norm = 0.4 if self.cns_coma else clamp(0.65 + self.habit * 1.8 - self.dopamine_habit * 0.25, 0.45, 2.5)
+            habit_full = max(100.0, float(self.cfg.get("habitFullHours", 1700.0)))
+            mastery_ceil = clamp(max(0.0, self.total_practice) / habit_full, 0.0, 1.0)
             if self.practice_today >= norm:
                 self.streak_days += 1
                 if self.streak_days % 7 == 0 and self.streak_shields < 3:
                     self.streak_shields += 1
-                gain = (0.022 if self.breaks_today == 0 else 0.010) * (1.0 - self.dopamine_habit * 0.45)
-                self.habit = clamp(self.habit + gain * (1.0 - self.habit * 0.45), 0.0, 1.0)
                 reward += 2.2 + min(2.5, self.streak_days * 0.12)
             elif self.practice_today >= 0.30 and self.streak_shields > 0:
                 self.streak_shields -= 1
-                self.habit = clamp(self.habit + 0.004, 0.0, 1.0)
             else:
                 self.streak_days = 0
-                decay = 1.0 - (0.5 ** (1.0 / max(5.0, self.cfg["habitHalfLifeDays"])))
-                self.habit = clamp(self.habit * (1.0 - decay), 0.0, 1.0)
+                if self.practice_today < 0.15:
+                    decay = 1.0 - (0.5 ** (1.0 / max(14.0, self.cfg["habitHalfLifeDays"] * 3.0)))
+                    self.habit = clamp(max(mastery_ceil * 0.75, self.habit * (1.0 - decay)), 0.0, 1.0)
 
             if self.dopamine_today <= 0.01:
                 prev_d = self.dopamine_habit

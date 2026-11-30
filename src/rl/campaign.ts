@@ -66,7 +66,6 @@ export function runLifeCampaign(
   const defaultWakeHour = ((dna.preferredSleepStartHour + dna.avgSleepHours) % 24 + 24) % 24;
 
   let state: SimState = createInitialState(config, {
-    initialHabit: 0.08,
     initialDopamineHabit: dna.initialDopamineHabit,
     initialMacroWill: options?.initialMacroWill ?? 12,
     initialPracticeHours: 34.82,

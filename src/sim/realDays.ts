@@ -1,6 +1,12 @@
 import { ActionId, CalibratedDNA, NUM_ACTIONS, PhysicsConfig, SimState, TICKS_PER_DAY } from './types';
 import { borgToPct, ExperimentCheckin, isValidBorgScore } from './experiments';
-import { computeRestedDailyWillCap, createInitialState, createRng, stepEnvironment } from './lifeEnv';
+import {
+  computeHabitFromPracticeHours,
+  computeRestedDailyWillCap,
+  createInitialState,
+  createRng,
+  stepEnvironment,
+} from './lifeEnv';
 
 export interface RealDaySlot {
   slot: number; // 0..95 (0 = 00:00..00:15, 52 = 13:00..13:15, 95 = 23:45..24:00)
@@ -598,8 +604,14 @@ export function reconstructRealDayStateAtSlot(
 
   // Find earliest Borg-annotated waking slot on this day to initialize subjective morning tank (0..10 -> 0..100%)
   const firstBorgSlot = day.slots.find((s) => s !== null && s.actionId !== ActionId.SLEEP && s.dailyWillBorg !== null);
+  const priorDaysPractice = Math.max(
+    0,
+    (rollingHistory?.totalPracticeHoursAllTime ?? day.stats.practiceHours) - day.stats.practiceHours
+  );
+  const startDayTotalPractice = 34.82 + priorDaysPractice;
   const st = createInitialState(personalConfig, {
-    initialHabit: 0.08,
+    initialPracticeHours: startDayTotalPractice,
+    initialHabit: computeHabitFromPracticeHours(startDayTotalPractice, personalConfig),
     initialDopamineHabit: dna.initialDopamineHabit,
     initialMacroWill: 50,
     initialHoursAwake: 0,
@@ -678,6 +690,7 @@ export function reconstructRealDayStateAtSlot(
   );
   const upToStats = computeRealDayStats(day.slots.map((s, idx) => (idx <= clampedSlot ? s : null)));
 
+  const cumulativePracticeAtSlot = Number((startDayTotalPractice + upToStats.practiceHours).toFixed(2));
   cur = {
     ...cur,
     tickInDay: clampedSlot,
@@ -689,7 +702,8 @@ export function reconstructRealDayStateAtSlot(
     mealsToday: upToStats.mealsCount,
     todaySchedule: fullSchedule,
     todayBreakFlags: fullBreaks,
-    totalPracticeHours: Number((34.82 + (rollingHistory?.totalPracticeHoursAllTime ?? day.stats.practiceHours)).toFixed(2)),
+    totalPracticeHours: cumulativePracticeAtSlot,
+    habit: computeHabitFromPracticeHours(cumulativePracticeAtSlot, personalConfig),
   };
 
   return {

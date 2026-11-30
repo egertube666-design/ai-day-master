@@ -7,7 +7,9 @@ import {
   computeBaselineMood,
   computeDailyWillCap,
   computeFocusEfficiency,
+  computeHabitFromPracticeHours,
   computeMoodCeiling,
+  computePracticeEaseFactor,
   computeRestedDailyWillCap,
   createInitialState,
   createRng,
@@ -435,7 +437,6 @@ test('206y pretrained PPO 14-day schedule-invariance audit: succeeds across CSV 
     const rng = createRng(2026);
     const bedHour = ((sched.wakeHour - dna.avgSleepHours) % 24 + 24) % 24;
     let st = createInitialState(cfg, {
-      initialHabit: 0.08,
       initialDopamineHabit: dna.initialDopamineHabit,
       initialMacroWill: 12,
       initialHoursAwake: 0,
@@ -546,6 +547,114 @@ test('206y pretrained PPO 14-day schedule-invariance audit: succeeds across CSV 
     );
   }
 });
+
+test('1,700-hour practice habit curve & continuous 3.0x ease factor: fractional % per slot, ~15.5% at 263h, 1.50x at 25%, 3.00x at 1,700h', () => {
+  const dna = calibrateFromSttCsv('');
+  const cfg = DEFAULT_PHYSICS_CONFIG;
+
+  // 1. Exact cumulative hour milestones (1,700h = 100%, NEVER 98% at 263h!)
+  const day1 = createInitialState(cfg); // 34.82h default
+  assert.ok(
+    Math.abs(day1.habit - 34.82 / 1700) < 1e-6,
+    `Day-1 34.82h habit must be ~2.05% (0.02048), got ${(day1.habit * 100).toFixed(2)}%`
+  );
+
+  const h263 = computeHabitFromPracticeHours(263, cfg);
+  assert.ok(
+    h263 > 0.15 && h263 < 0.16,
+    `At 263h, habit must be ~15.47% (never 98%), got ${(h263 * 100).toFixed(2)}%`
+  );
+  assert.equal(computeHabitFromPracticeHours(425, cfg), 0.25, '425h must equal 25.00% habit');
+  assert.equal(computeHabitFromPracticeHours(850, cfg), 0.5, '850h must equal 50.00% habit');
+  assert.equal(computeHabitFromPracticeHours(1700, cfg), 1.0, '1,700h must reach 100.00% habit');
+  assert.equal(computeHabitFromPracticeHours(2000, cfg), 1.0, '2,000h clamps cleanly at 100.00% habit');
+
+  // 2. Smooth continuous ease factor on every fraction of a percent (0% -> 1.00x, 25% -> 1.50x, 50% -> 2.00x, 100% -> 3.00x)
+  assert.equal(computePracticeEaseFactor(0.0, cfg), 1.0);
+  assert.equal(computePracticeEaseFactor(0.25, cfg), 1.5);
+  assert.equal(computePracticeEaseFactor(0.5, cfg), 2.0);
+  assert.equal(computePracticeEaseFactor(1.0, cfg), 3.0);
+
+  // Strict monotonicity across every 0.1% step (0.001)
+  for (let p = 0; p < 1000; p++) {
+    const e1 = computePracticeEaseFactor(p / 1000, cfg);
+    const e2 = computePracticeEaseFactor((p + 1) / 1000, cfg);
+    assert.ok(e2 > e1, `Ease must strictly increase at every 0.1% fraction (step ${p})`);
+  }
+
+  // 3. Every single 15-min slot of practice grows habit smoothly by gradual fractions of a percent without midnight jumps
+  let slotState = createInitialState(cfg, {
+    initialPracticeHours: 420,
+    initialDopamineHabit: 0.05,
+    initialMacroWill: 90,
+    initialMood: 50,
+  });
+  const habitBeforeSlot = slotState.habit;
+  const afterOneSlot = stepEnvironment(slotState, ActionId.PRACTICE_DEEP, cfg, dna, createRng(7));
+  const deltaPct = (afterOneSlot.state.habit - habitBeforeSlot) * 100;
+  assert.ok(
+    deltaPct > 0.005 && deltaPct < 0.03,
+    `Single 15m practice slot must add a gradual fraction of a percent (~0.01-0.015%), got +${deltaPct.toFixed(4)}%`
+  );
+
+  // End-of-day rollover must NOT add artificial +2.2% habit jumps!
+  const endOfDayState = {
+    ...afterOneSlot.state,
+    tickInDay: 95,
+    practiceTodayHours: 2.5,
+    workTodayHours: 3.0,
+    choresTodayHours: 1.75,
+    sleepLastNightHours: 9.0,
+  };
+  const habitBeforeMidnight = endOfDayState.habit;
+  const afterMidnight = stepEnvironment(endOfDayState, ActionId.CLEAN_REST, cfg, dna, createRng(8));
+  assert.equal(afterMidnight.dayEnded, true);
+  assert.equal(
+    afterMidnight.state.habit,
+    habitBeforeMidnight,
+    'Midnight rollover must not inflate habit beyond practiced hours / 1,700h'
+  );
+
+  // 4. Direct physics verification: 100% habit (1,700h) makes PRACTICE_DEEP 3.0x easier in willpower & resistance than 0% habit!
+  const baseClean = {
+    ...createInitialState(cfg, {
+      initialHabit: 0,
+      initialPracticeHours: 0,
+      initialDopamineHabit: 0,
+      initialMacroWill: 95,
+      initialMood: 50,
+    }),
+    dailyWill: 60,
+    dailyWillCap: 60,
+    resistance: 10,
+    practiceTodayHours: 0,
+    lastAction: ActionId.PRACTICE_DEEP,
+    consecutiveSameAction: 1,
+  };
+  const masterClean = {
+    ...baseClean,
+    habit: 1.0,
+    totalPracticeHours: 1700,
+  };
+
+  const stepZero = stepEnvironment(baseClean, ActionId.PRACTICE_DEEP, cfg, dna, createRng(11));
+  const stepMaster = stepEnvironment(masterClean, ActionId.PRACTICE_DEEP, cfg, dna, createRng(11));
+
+  const willSpentZero = 60 - stepZero.state.dailyWill;
+  const willSpentMaster = 60 - stepMaster.state.dailyWill;
+  const resGainZero = stepZero.state.resistance - 10;
+  const resGainMaster = stepMaster.state.resistance - 10;
+
+  assert.ok(
+    Math.abs(willSpentZero / willSpentMaster - 3.0) < 1e-4,
+    `At 100% habit (1,700h), willpower cost must be 3.0x lower (got ${(willSpentZero / willSpentMaster).toFixed(4)}x)`
+  );
+  assert.ok(
+    Math.abs(resGainZero / resGainMaster - 3.0) < 1e-4,
+    `At 100% habit (1,700h), resistance buildup must be 3.0x lower (got ${(resGainZero / resGainMaster).toFixed(4)}x)`
+  );
+});
+
 
 
 

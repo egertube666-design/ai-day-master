@@ -549,8 +549,9 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
 
     const isUnclippedAdvisor = (config.morningCapMode ?? 'auto_db') !== 'sim_coma';
     const estMacro = macroWillKnown ? borgToPct(macroWillBorg) : isUnclippedAdvisor ? 65 : 12;
+    const totalPracticeAllTime = 34.82 + Math.max(effectivePracticeToday, rollingHistory.totalPracticeHoursAllTime);
     const st = createInitialState(config, {
-      initialHabit: 0.08,
+      initialPracticeHours: totalPracticeAllTime,
       initialDopamineHabit: dna.initialDopamineHabit,
       initialMacroWill: estMacro,
       initialMood: borgToPct(moodBorg),

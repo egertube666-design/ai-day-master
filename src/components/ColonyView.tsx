@@ -21,7 +21,12 @@ import {
   SimState,
   TICKS_PER_DAY,
 } from '../sim/types';
-import { computeMoodCeiling, computeRestedDailyWillCap, computeStability } from '../sim/lifeEnv';
+import {
+  computeMoodCeiling,
+  computePracticeEaseFactor,
+  computeRestedDailyWillCap,
+  computeStability,
+} from '../sim/lifeEnv';
 import { describeMoodFrom100 } from '../sim/experiments';
 import {
   RealDayIndexRow,
@@ -299,6 +304,8 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
     config.goalHours
   );
   const moodInfo = describeMoodFrom100(viewState.mood);
+  const practiceEase = computePracticeEaseFactor(viewState.habit, config);
+  const habitPctPrecise = `${(viewState.habit * 100).toFixed(2)}%`;
 
   const brainOptions: { id: BrainPresetId; label: string }[] = [
     { id: 'master', label: '206 лет: Мастер' },
@@ -788,12 +795,12 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
             </div>
             <div className="mt-1 flex items-baseline gap-1.5 font-mono tabular-nums">
               <span className="text-lg font-bold text-[#38BDF8]">{viewState.practiceTodayHours.toFixed(2)} ч</span>
-              <span className="text-xs text-[#64748B]">· {viewState.totalPracticeHours.toFixed(0)} ч</span>
+              <span className="text-xs text-[#64748B]">· {viewState.totalPracticeHours.toFixed(1)} ч</span>
             </div>
             <div className="mt-1 text-[11px] text-[#94A3B8] font-mono tabular-nums">
               {colonyMode === 'real'
-                ? `7д ср.: ${rollingHistory.rollingPracticeHours7d.toFixed(2)} ч/д`
-                : `Привычка: ${Math.round(viewState.habit * 100)}%`}
+                ? `${habitPctPrecise} · ×${practiceEase.toFixed(2)} · 7д ${rollingHistory.rollingPracticeHours7d.toFixed(1)}ч`
+                : `Привычка: ${habitPctPrecise} · ×${practiceEase.toFixed(2)}`}
             </div>
           </div>
 
@@ -1010,9 +1017,15 @@ export const ColonyView: React.FC<ColonyViewProps> = ({
               barColor={viewState.craving > 60 ? '#EF4444' : '#FB923C'}
             />
             <MeterRow
-              label="Привычка практики"
+              label={`Привычка практики (${config.habitFullHours}ч)`}
               value={viewState.habit * 100}
+              valueText={habitPctPrecise}
               barColor="#10B981"
+              statusText={`Лёгкость ×${practiceEase.toFixed(2)}`}
+              ticks={[
+                { pct: 25, label: '25% (425 ч) — ×1.50 легче', color: '#38BDF8' },
+                { pct: 50, label: '50% (850 ч) — ×2.00 легче', color: '#34D399' },
+              ]}
             />
             <MeterRow
               label="Зависимость YouTube"

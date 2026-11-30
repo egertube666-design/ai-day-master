@@ -54,7 +54,6 @@ function buildInitialTwinState(cfg: PhysicsConfig, dnaData: CalibratedDNA): SimS
   const wakeHour = (dnaData.preferredSleepStartHour + dnaData.avgSleepHours) % 24;
   const isSimComa = (cfg.morningCapMode ?? 'auto_db') === 'sim_coma';
   return createInitialState(cfg, {
-    initialHabit: 0.08,
     initialDopamineHabit: dnaData.initialDopamineHabit,
     initialMacroWill: isSimComa ? 12 : 65,
     startHour: wakeHour,

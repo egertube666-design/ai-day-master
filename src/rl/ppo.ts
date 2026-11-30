@@ -532,8 +532,11 @@ export class MaskablePPOAgent {
     const initSleepDebt = rng() < 0.35 ? rng() * 4.5 : 0;
     const initRollingSleep = clamp(dna.avgSleepHours - initSleepDebt * 0.4 + (rng() - 0.5) * 1.2, 6.0, 10.2);
     const initCleanRatio = clamp(initHabit * 0.6 + (1 - initDopa) * 0.35 + (rng() - 0.5) * 0.3, 0.05, 1.0);
+    const habitFullHours = Math.max(100, config.habitFullHours ?? 1700);
+    const initPracticeHours = Math.max(34.82, initHabit * habitFullHours);
     let state = createInitialState(config, {
       initialHabit: initHabit,
+      initialPracticeHours: initPracticeHours,
       initialDopamineHabit: clamp(initDopa, 0, 0.95),
       initialMacroWill: startMacro,
       initialMood: initMood,
@@ -603,7 +606,6 @@ export class MaskablePPOAgent {
       state = stepRes.state;
       if (stepRes.done) {
         state = createInitialState(config, {
-          initialHabit: 0.08,
           initialDopamineHabit: dna.initialDopamineHabit,
           startHour: rng() * 24,
         });

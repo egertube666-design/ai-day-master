@@ -140,6 +140,8 @@ export interface PhysicsConfig {
   pulseWarmupDiscount: number; // Resistance discount on subsequent deep practice (default 0.30)
   firstChipCravingSpike: number; // Craving spike on 15m cheap dopamine (default 35)
   habitHalfLifeDays: number; // Slow inertia half-life (default 28)
+  habitFullHours: number; // Cumulative practice hours required for 100% practice habit (default 1700)
+  maxPracticeEaseFactor: number; // Continuous ease multiplier at 100% habit vs 0% start (default 3.0 -> 3x easier)
   enablePulseActions: boolean; // Toggle to A/B test whether 10s/20s pulse is OP
   morningCapMode?: MorningCapMode; // 'auto_db' (data-driven, 100% until DB accumulated) | 'unclipped_100' | 'sim_coma'
   autoMorningCapRatio?: number; // 0.30..1.00 auto-estimated morning ceiling from logged standard actions (default 1.0)
@@ -150,7 +152,7 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   dailyWorkTargetHours: 3.0,
   dailyChoresTargetHours: 1.75,
   baseWillpowerCap: 38,
-  habitWillpowerBonus: 34,
+  habitWillpowerBonus: 26,
   overdraftMultiplier: 2.2,
   comaEnterThreshold: 20,
   comaExitThreshold: 45,
@@ -164,6 +166,8 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   pulseWarmupDiscount: 0.30,
   firstChipCravingSpike: 35,
   habitHalfLifeDays: 28,
+  habitFullHours: 1700,
+  maxPracticeEaseFactor: 3.0,
   enablePulseActions: true,
   morningCapMode: 'sim_coma',
   autoMorningCapRatio: 1.0,
