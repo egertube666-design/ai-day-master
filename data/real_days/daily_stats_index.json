@@ -1,7 +1,5 @@
 {
-  "updatedAt": "2026-11-29T23:47:35.000Z",
-  "gitTracked": true,
-  "storageDir": "data/real_days/",
+  "updatedAt": "2026-11-30T00:00:00.000Z",
   "rollingHistory": {
     "daysWithData": 0,
     "totalLoggedHoursAllTime": 0,

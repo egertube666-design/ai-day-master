@@ -1,5 +1,6 @@
-import { ActionId, NUM_ACTIONS, TICKS_PER_DAY } from './types';
-import { ExperimentCheckin, isValidBorgScore } from './experiments';
+import { ActionId, CalibratedDNA, NUM_ACTIONS, PhysicsConfig, SimState, TICKS_PER_DAY } from './types';
+import { borgToPct, ExperimentCheckin, isValidBorgScore } from './experiments';
+import { computeRestedDailyWillCap, createInitialState, createRng, stepEnvironment } from './lifeEnv';
 
 export interface RealDaySlot {
   slot: number; // 0..95 (0 = 00:00..00:15, 52 = 13:00..13:15, 95 = 23:45..24:00)
@@ -549,4 +550,152 @@ export function extractCalibrationCheckinsFromRealDays(days: RealDayRecord[]): E
     }
   }
   return out;
+}
+
+/**
+ * Finds all empty (unlogged) 15-minute slot indices between wake-up slot and `upToSlot` (inclusive)
+ * so the user can highlight all missed slots in 1 click without overwriting already-logged slots.
+ */
+export function findMissedSlotIndices(
+  day: RealDayRecord,
+  wakeTimeHm: string | null,
+  upToSlot: number = TICKS_PER_DAY - 1
+): number[] {
+  const clampedEnd = Math.max(0, Math.min(TICKS_PER_DAY - 1, Math.floor(upToSlot)));
+  const wakeIdx = wakeTimeHm ? hmToSlotIndex(wakeTimeHm) : null;
+  const startIdx = wakeIdx !== null && wakeIdx <= clampedEnd ? wakeIdx : 0;
+  const missed: number[] = [];
+  for (let i = startIdx; i <= clampedEnd; i++) {
+    if (!day.slots[i]) {
+      missed.push(i);
+    }
+  }
+  return missed;
+}
+
+/**
+ * Reconstructs a complete SimState snapshot at a specific 15-min slot (`0..95`) of a RealDayRecord
+ * so ColonyView's "Мой реальный день" mode supports full day rollback and smooth 96-slot slider scrubbing!
+ * Uses unclipped subjective morning willpower (100% scale, or autoMorningCapRatio from DB — zero hardcoded 30% cut).
+ */
+export function reconstructRealDayStateAtSlot(
+  day: RealDayRecord,
+  targetSlotIdx: number,
+  config: PhysicsConfig,
+  dna: CalibratedDNA,
+  rollingHistory?: RollingRealHistorySummary
+): {
+  state: SimState;
+  slotEntry: RealDaySlot | null;
+  slotTimeHm: string;
+  loggedUpToSlotHours: number;
+} {
+  const clampedSlot = Math.max(0, Math.min(TICKS_PER_DAY - 1, Math.floor(targetSlotIdx)));
+  const personalConfig: PhysicsConfig = {
+    ...config,
+    morningCapMode: config.morningCapMode === 'sim_coma' ? 'auto_db' : config.morningCapMode ?? 'auto_db',
+  };
+
+  // Find earliest Borg-annotated waking slot on this day to initialize subjective morning tank (0..10 -> 0..100%)
+  const firstBorgSlot = day.slots.find((s) => s !== null && s.actionId !== ActionId.SLEEP && s.dailyWillBorg !== null);
+  const st = createInitialState(personalConfig, {
+    initialHabit: 0.08,
+    initialDopamineHabit: dna.initialDopamineHabit,
+    initialMacroWill: 50,
+    initialHoursAwake: 0,
+    initialSleepDebtHours: rollingHistory?.rollingSleepDebtHours ?? 0,
+    initialRollingSleepHours: rollingHistory?.rollingSleepHours7d ?? dna.avgSleepHours,
+    initialRollingCleanDayRatio: rollingHistory?.rollingCleanDayRatio7d ?? 0.5,
+    startHour: 0,
+  });
+
+  const fullTankCap = computeRestedDailyWillCap(st.habit, personalConfig, st.dopamineHabit);
+  const autoRatio = Math.max(0.3, Math.min(1.0, personalConfig.autoMorningCapRatio ?? 1.0));
+  st.dailyWillCap = fullTankCap * autoRatio;
+  st.dailyWill = firstBorgSlot?.dailyWillBorg !== null && firstBorgSlot?.dailyWillBorg !== undefined
+    ? (firstBorgSlot.dailyWillBorg / 10) * fullTankCap
+    : st.dailyWillCap;
+  st.dailyWillCap = Math.max(st.dailyWillCap, st.dailyWill);
+  st.cnsComa = false;
+
+  const rng = createRng(2026);
+  let cur = st;
+  let loggedCountUpTo = 0;
+  const wakeSlot = day.wakeTimeHm ? hmToSlotIndex(day.wakeTimeHm) : null;
+
+  for (let i = 0; i <= clampedSlot; i++) {
+    const entry = day.slots[i] ?? null;
+    cur.tickInDay = i;
+    if (wakeSlot !== null && i === wakeSlot) {
+      cur.hoursAwake = 0;
+      cur.ticksSinceWake = 0;
+      if (firstBorgSlot?.dailyWillBorg !== null && firstBorgSlot?.dailyWillBorg !== undefined) {
+        cur.dailyWill = (firstBorgSlot.dailyWillBorg / 10) * fullTankCap;
+      } else {
+        cur.dailyWill = cur.dailyWillCap;
+      }
+    }
+
+    if (entry) {
+      loggedCountUpTo++;
+      const stepped = stepEnvironment(cur, entry.actionId, personalConfig, dna, rng);
+      cur = stepped.state;
+      // Anchor directly to user's subjective 0..10 Borg ratings whenever recorded on this slot!
+      if (entry.energyBorg !== null) cur.energy = borgToPct(entry.energyBorg);
+      if (entry.dailyWillBorg !== null) {
+        cur.dailyWill = (entry.dailyWillBorg / 10) * fullTankCap;
+        cur.dailyWillCap = Math.max(cur.dailyWillCap, cur.dailyWill);
+      }
+      if (entry.burnBorg !== null) {
+        cur.resistance = borgToPct(entry.burnBorg);
+      }
+      if (entry.moodBorg !== null) {
+        cur.mood = borgToPct(entry.moodBorg);
+      }
+      cur.lastAction = entry.actionId;
+    } else {
+      // Unlogged slot: gently advance awake time after wakeSlot without inventing fake work/practice hours
+      const beforeWake = wakeSlot !== null && i < wakeSlot;
+      if (beforeWake) {
+        cur.lastAction = ActionId.SLEEP;
+      } else {
+        cur.hoursAwake = Math.min(24, cur.hoursAwake + 0.25);
+        cur.ticksSinceWake = (cur.ticksSinceWake ?? 0) + 1;
+        cur.satiety = Math.max(15, cur.satiety - 2.2);
+        cur.energy = Math.max(15, cur.energy - 0.9);
+        if (i === clampedSlot) {
+          cur.lastAction = ActionId.CLEAN_REST;
+        }
+      }
+    }
+  }
+
+  // Populate full 96-slot visual bar from the entire day's saved slots while positioning cursor at clampedSlot
+  const fullSchedule = Array.from({ length: TICKS_PER_DAY }, (_, idx) => day.slots[idx]?.actionId ?? null);
+  const fullBreaks = Array.from(
+    { length: TICKS_PER_DAY },
+    (_, idx) => day.slots[idx]?.actionId === ActionId.CHEAP_DOPAMINE
+  );
+  const upToStats = computeRealDayStats(day.slots.map((s, idx) => (idx <= clampedSlot ? s : null)));
+
+  cur = {
+    ...cur,
+    tickInDay: clampedSlot,
+    workTodayHours: upToStats.workHours,
+    practiceTodayHours: upToStats.practiceHours,
+    choresTodayHours: upToStats.mealChoresHours,
+    sleepTodayHours: upToStats.sleepHours,
+    dopamineTodayHours: upToStats.youtubeHours,
+    mealsToday: upToStats.mealsCount,
+    todaySchedule: fullSchedule,
+    todayBreakFlags: fullBreaks,
+    totalPracticeHours: Number((34.82 + (rollingHistory?.totalPracticeHoursAllTime ?? day.stats.practiceHours)).toFixed(2)),
+  };
+
+  return {
+    state: cur,
+    slotEntry: day.slots[clampedSlot] ?? null,
+    slotTimeHm: slotIndexToHm(clampedSlot),
+    loggedUpToSlotHours: Number((loggedCountUpTo * 0.25).toFixed(2)),
+  };
 }

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { ActionId } from './types';
+import { ActionId, DEFAULT_PHYSICS_CONFIG } from './types';
+import { buildFallbackDNA } from './csvParser';
 import { calibratePhysicsFromCheckins } from './experiments';
 import {
   applyBatchSlotsToDay,
@@ -12,7 +13,9 @@ import {
   computeRollingHistoryFromRealDays,
   createEmptyRealDay,
   extractCalibrationCheckinsFromRealDays,
+  findMissedSlotIndices,
   isValidDateKey,
+  reconstructRealDayStateAtSlot,
   shiftDateKey,
   slotIndexToHm,
   slotRangeToLabel,
@@ -134,6 +137,39 @@ test('Rolling 7-day real history tracks sleep debt and clean-day ratio for dynam
   assert.ok(rolling.rollingSleepDebtHours > 2.5, 'Short sleep days must accumulate positive sleep debt');
 });
 
+test('findMissedSlotIndices and reconstructRealDayStateAtSlot power missed-slot selection and 96-slot Colony scrubbing', () => {
+  const dna = buildFallbackDNA();
+  const cfg = { ...DEFAULT_PHYSICS_CONFIG, morningCapMode: 'auto_db' as const, autoMorningCapRatio: 1.0 };
+  let day = createEmptyRealDay('2026-11-29', '13:00'); // wake slot = 52
+  day = applyBatchSlotsToDay(day, {
+    dateKey: '2026-11-29',
+    slotIndices: [54, 55], // 13:30–14:00 logged as WORK_DEEP with subjective dailyWillBorg = 8.0 -> 7.0
+    actionId: ActionId.WORK_DEEP,
+    source: 'retroactive',
+    startBorg: { energyBorg: 8.0, dailyWillBorg: 8.0, burnBorg: 2.5, moodBorg: 6.0 },
+    endBorg: { energyBorg: 7.5, dailyWillBorg: 7.0, burnBorg: 3.5, moodBorg: 5.5 },
+  });
+
+  // Missed slots from wake (52 = 13:00) up to 14:30 (slot 58): should pick [52, 53, 56, 57, 58] skipping [54, 55]
+  const missed = findMissedSlotIndices(day, '13:00', 58);
+  assert.deepEqual(missed, [52, 53, 56, 57, 58]);
+
+  const rolling = computeRollingHistoryFromRealDays([day], dna.avgSleepHours);
+  const snapEarly = reconstructRealDayStateAtSlot(day, 52, cfg, dna, rolling);
+  const snapWork = reconstructRealDayStateAtSlot(day, 55, cfg, dna, rolling);
+
+  assert.equal(snapEarly.slotTimeHm, '13:00');
+  assert.equal(snapEarly.state.workTodayHours, 0);
+  assert.equal(snapEarly.state.cnsComa, false, 'Real-day mode must NOT clip morning tank to 30% CNS coma');
+
+  assert.equal(snapWork.slotTimeHm, '13:45');
+  assert.equal(snapWork.state.lastAction, ActionId.WORK_DEEP);
+  assert.equal(snapWork.state.workTodayHours, 0.5);
+  // Subjective 7.0/10 must represent 70% of full rested morning cap (not clipped to 30%!)
+  const ratio = snapWork.state.dailyWill / snapWork.state.dailyWillCap;
+  assert.ok(ratio >= 0.65 && ratio <= 0.75, `Expected ~70% subjective tank at 7.0/10, got ${(ratio * 100).toFixed(1)}%`);
+});
+
 test('.gitignore keeps data/real_days/ and data/experiments/ tracked for git push while ignoring dist/ and logs', () => {
   const res = checkGitIgnoreWithProjectRules([
     'data/real_days/2026-11-29.json',
@@ -160,3 +196,4 @@ test('.gitignore keeps data/real_days/ and data/experiments/ tracked for git pus
   assert.equal(res['dist/index.html'], true, 'dist/ build output must remain gitignored');
   assert.equal(res['debug.log'], true, '*.log files must remain gitignored');
 });
+

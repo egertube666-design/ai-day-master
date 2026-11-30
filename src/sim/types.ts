@@ -119,6 +119,8 @@ export type LogCategory =
   | 'CHEAP_DOPAMINE'
   | 'SLEEP';
 
+export type MorningCapMode = 'auto_db' | 'unclipped_100' | 'sim_coma';
+
 export interface PhysicsConfig {
   goalHours: number;
   dailyWorkTargetHours: number;
@@ -139,6 +141,8 @@ export interface PhysicsConfig {
   firstChipCravingSpike: number; // Craving spike on 15m cheap dopamine (default 35)
   habitHalfLifeDays: number; // Slow inertia half-life (default 28)
   enablePulseActions: boolean; // Toggle to A/B test whether 10s/20s pulse is OP
+  morningCapMode?: MorningCapMode; // 'auto_db' (data-driven, 100% until DB accumulated) | 'unclipped_100' | 'sim_coma'
+  autoMorningCapRatio?: number; // 0.30..1.00 auto-estimated morning ceiling from logged standard actions (default 1.0)
 }
 
 export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
@@ -161,6 +165,8 @@ export const DEFAULT_PHYSICS_CONFIG: PhysicsConfig = {
   firstChipCravingSpike: 35,
   habitHalfLifeDays: 28,
   enablePulseActions: true,
+  morningCapMode: 'sim_coma',
+  autoMorningCapRatio: 1.0,
 };
 
 export interface CleanedAnomaly {

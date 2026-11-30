@@ -68,6 +68,46 @@ test('Day-1 real depleted CNS reserve (12%) starts in CNS Coma and caps morning 
   const capMid = computeDailyWillCap(0.08, false, 8.5, 15, DEFAULT_PHYSICS_CONFIG, 0.88, 50);
   const capFull = computeDailyWillCap(0.08, false, 8.5, 8, DEFAULT_PHYSICS_CONFIG, 0.88, 100);
   assert.ok(capComa < capMid && capMid < capFull, 'Morning dailyWillCap must increase smoothly with macroWill');
+
+  // Unclipped 100% and Auto-DB modes: zero artificial 30% cut, scaling cleanly only when DB derives autoMorningCapRatio
+  const restedRef = computeRestedDailyWillCap(0.08, DEFAULT_PHYSICS_CONFIG, 0.88);
+  const unclippedCap = computeDailyWillCap(
+    0.08,
+    false,
+    9.0,
+    0,
+    { ...DEFAULT_PHYSICS_CONFIG, morningCapMode: 'unclipped_100' },
+    0.88,
+    12
+  );
+  assert.ok(
+    Math.abs(unclippedCap - restedRef) < 1.5,
+    `unclipped_100 must preserve ~100% of rested morning tank without 30% coma cut (got ${unclippedCap} vs ${restedRef})`
+  );
+
+  const autoDefaultCap = computeDailyWillCap(
+    0.08,
+    false,
+    9.0,
+    0,
+    { ...DEFAULT_PHYSICS_CONFIG, morningCapMode: 'auto_db', autoMorningCapRatio: 1.0 },
+    0.88,
+    12
+  );
+  const autoCalibrated60Cap = computeDailyWillCap(
+    0.08,
+    false,
+    9.0,
+    0,
+    { ...DEFAULT_PHYSICS_CONFIG, morningCapMode: 'auto_db', autoMorningCapRatio: 0.6 },
+    0.88,
+    12
+  );
+  assert.equal(autoDefaultCap, unclippedCap);
+  assert.ok(
+    Math.abs(autoCalibrated60Cap / autoDefaultCap - 0.6) < 0.04,
+    'auto_db must scale morning ceiling proportionally to DB-derived autoMorningCapRatio'
+  );
 });
 
 test('Emotional state (mood): acute anger/sadness penalizes practice, sleep resets toward baseline, ecstasy unlocks only with mastery', () => {

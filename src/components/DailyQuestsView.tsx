@@ -5,11 +5,13 @@ import {
   ChevronUp,
   Clock,
   Download,
+  Eye,
   Pause,
   Play,
   RotateCcw,
   Save,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import {
@@ -57,6 +59,7 @@ import {
   RealDayRecord,
   RealDaysSummaryResponse,
   RollingRealHistorySummary,
+  slotIndexToHm,
 } from '../sim/realDays';
 import { getTodayDateKey } from '../sim/experiments';
 import { MaskablePPOAgent } from '../rl/ppo';
@@ -70,6 +73,10 @@ interface DailyQuestsViewProps {
   trainProgress?: { completed: number; total: number };
   initialExperiments?: ExperimentsSummaryResponse | null;
   initialRealDays?: RealDaysSummaryResponse | null;
+  sharedRealDay?: RealDayRecord;
+  onChangeSharedRealDay?: (day: RealDayRecord) => void;
+  onSelectSharedRealDate?: (dateKey: string) => Promise<void>;
+  onOpenColonyRealMode?: () => void;
   onSyncBootstrap?: (
     exp: ExperimentsSummaryResponse | null,
     rd: RealDaysSummaryResponse | null
@@ -136,23 +143,37 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   trainProgress,
   initialExperiments = null,
   initialRealDays = null,
+  sharedRealDay,
+  onChangeSharedRealDay,
+  onSelectSharedRealDate,
+  onOpenColonyRealMode,
   onSyncBootstrap,
   onApplyCalibratedPhysics,
   onRetrainWithCalibratedPhysics,
 }) => {
   const [summary, setSummary] = useState<ExperimentsSummaryResponse | null>(() => initialExperiments);
   const [realDaysSummary, setRealDaysSummary] = useState<RealDaysSummaryResponse | null>(() => initialRealDays);
-  const [selectedRealDay, setSelectedRealDay] = useState<RealDayRecord>(() =>
-    initialRealDays?.todayRecord ?? createEmptyRealDay(getTodayDateKey())
+  const [localRealDay, setLocalRealDay] = useState<RealDayRecord>(() =>
+    sharedRealDay ?? initialRealDays?.todayRecord ?? createEmptyRealDay(getTodayDateKey())
   );
+  const selectedRealDay = sharedRealDay ?? localRealDay;
+  const updateSelectedRealDay = useCallback(
+    (next: RealDayRecord) => {
+      setLocalRealDay(next);
+      onChangeSharedRealDay?.(next);
+    },
+    [onChangeSharedRealDay]
+  );
+
   const [loading, setLoading] = useState<boolean>(() => !initialExperiments);
   const [apiError, setApiError] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [saving, setSaving] = useState<boolean>(false);
 
-  // Active quest / session
-  const [selectedQuestId, setSelectedQuestId] = useState<string>(DAILY_CALIBRATION_QUESTS[0].id);
+  // Active quest / session (defaults to normal everyday Copilot D-02)
+  const [selectedQuestId, setSelectedQuestId] = useState<string>('quest_ai_copilot_live');
   const [activeSession, setActiveSession] = useState<ExperimentSession | null>(null);
+  const [showOtherProtocols, setShowOtherProtocols] = useState<boolean>(false);
 
   // 15-minute EMA countdown timer
   const [secondsLeft, setSecondsLeft] = useState<number>(FIFTEEN_MIN_SEC);
@@ -167,12 +188,12 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   // Quick meal / hunger indicator so Live Advisor knows whether eating is allowed (<=50% satiety)
   const [hungerLevel, setHungerLevel] = useState<QuickHungerState>('fed');
 
-  // Core 4 human-friendly Borg CR10 sliders (0–10, 0.5 increments)
-  const [actualActionId, setActualActionId] = useState<ActionId>(ActionId.CLEAN_REST);
-  const [energyBorg, setEnergyBorg] = useState<number>(6.0);
-  const [dailyWillBorg, setDailyWillBorg] = useState<number>(3.0);
-  const [burnIntensityBorg, setBurnIntensityBorg] = useState<number>(4.5);
-  const [moodBorg, setMoodBorg] = useState<number>(4.0);
+  // Core 4 human-friendly Borg CR10 sliders (0–10 pure subjective scale from 100%, no forced 30% cut!)
+  const [actualActionId, setActualActionId] = useState<ActionId>(ActionId.PULSE_WORK);
+  const [energyBorg, setEnergyBorg] = useState<number>(6.5);
+  const [dailyWillBorg, setDailyWillBorg] = useState<number>(7.0);
+  const [burnIntensityBorg, setBurnIntensityBorg] = useState<number>(3.5);
+  const [moodBorg, setMoodBorg] = useState<number>(5.0);
 
   // Collapsible precision overrides
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
@@ -254,8 +275,18 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     [selectedQuestId]
   );
 
-  const coreQuests = useMemo(
-    () => DAILY_CALIBRATION_QUESTS.filter((q) => !q.isSituationalFallback),
+  const referenceProbeQuests = useMemo(
+    () =>
+      DAILY_CALIBRATION_QUESTS.filter(
+        (q) => q.id === 'quest_zero_stimulus_2h' || q.id === 'quest_pure_practice_2h'
+      ),
+    []
+  );
+  const everydayModeQuests = useMemo(
+    () =>
+      DAILY_CALIBRATION_QUESTS.filter(
+        (q) => q.id === 'quest_ai_copilot_live' || q.id === 'quest_coma_recovery'
+      ),
     []
   );
   const fallbackQuests = useMemo(
@@ -275,16 +306,16 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
       };
       setSummary(data.experiments);
       setRealDaysSummary(data.realDays);
-      setSelectedRealDay((prev) =>
-        prev.dateKey === data.realDays.todayDateKey ? data.realDays.todayRecord : prev
-      );
+      if (selectedRealDay.dateKey === data.realDays.todayDateKey) {
+        updateSelectedRealDay(data.realDays.todayRecord);
+      }
       onSyncBootstrap?.(data.experiments, data.realDays);
     } catch {
       setApiError('Не удалось подключиться к локальному серверу сохранения (/api/bootstrap).');
     } finally {
       setLoading(false);
     }
-  }, [onSyncBootstrap]);
+  }, [onSyncBootstrap, selectedRealDay.dateKey, updateSelectedRealDay]);
 
   // Sync incoming bootstrap props without firing redundant HTTP requests
   useEffect(() => {
@@ -297,16 +328,18 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
   useEffect(() => {
     if (initialRealDays) {
       setRealDaysSummary(initialRealDays);
-      setSelectedRealDay((prev) =>
-        prev.dateKey === initialRealDays.todayDateKey && prev.stats.loggedSlots === 0
-          ? initialRealDays.todayRecord
-          : prev
-      );
+      if (
+        !sharedRealDay &&
+        localRealDay.dateKey === initialRealDays.todayDateKey &&
+        localRealDay.stats.loggedSlots === 0
+      ) {
+        setLocalRealDay(initialRealDays.todayRecord);
+      }
       if (initialRealDays.todayRecord.wakeTimeHm) {
         setWakeTimeHm(initialRealDays.todayRecord.wakeTimeHm);
       }
     }
-  }, [initialRealDays]);
+  }, [initialRealDays, sharedRealDay, localRealDay.dateKey, localRealDay.stats.loggedSlots]);
 
   useEffect(() => {
     if (!initialExperiments || !initialRealDays) {
@@ -314,20 +347,31 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     }
   }, [initialExperiments, initialRealDays, loadSummary]);
 
-  const handleSelectRealDate = useCallback(async (dateKey: string) => {
-    setApiError(null);
-    try {
-      const res = await fetch(`/api/real-days/day/${encodeURIComponent(dateKey)}`);
-      if (!res.ok) throw new Error('Не удалось загрузить день');
-      const data = (await res.json()) as { day: RealDayRecord };
-      setSelectedRealDay(data.day);
-      if (data.day.wakeTimeHm) {
-        setWakeTimeHm(data.day.wakeTimeHm);
+  const handleSelectRealDate = useCallback(
+    async (dateKey: string) => {
+      setApiError(null);
+      if (onSelectSharedRealDate) {
+        try {
+          await onSelectSharedRealDate(dateKey);
+        } catch (e) {
+          setApiError(e instanceof Error ? e.message : 'Ошибка чтения дня.');
+        }
+        return;
       }
-    } catch (e) {
-      setApiError(e instanceof Error ? e.message : 'Ошибка чтения дня.');
-    }
-  }, []);
+      try {
+        const res = await fetch(`/api/real-days/day/${encodeURIComponent(dateKey)}`);
+        if (!res.ok) throw new Error('Не удалось загрузить день');
+        const data = (await res.json()) as { day: RealDayRecord };
+        updateSelectedRealDay(data.day);
+        if (data.day.wakeTimeHm) {
+          setWakeTimeHm(data.day.wakeTimeHm);
+        }
+      } catch (e) {
+        setApiError(e instanceof Error ? e.message : 'Ошибка чтения дня.');
+      }
+    },
+    [onSelectSharedRealDate, updateSelectedRealDay]
+  );
 
   const handleSaveBatchSlots = useCallback(
     async (params: {
@@ -360,7 +404,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         rollingHistory: RollingRealHistorySummary;
       };
       if (saved.day.dateKey === selectedRealDay.dateKey) {
-        setSelectedRealDay(saved.day);
+        updateSelectedRealDay(saved.day);
       }
       setRealDaysSummary((prev) => {
         const next: RealDaysSummaryResponse = {
@@ -382,7 +426,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         await loadSummary();
       }
     },
-    [selectedRealDay.dateKey, onSyncBootstrap, loadSummary]
+    [selectedRealDay.dateKey, updateSelectedRealDay, onSyncBootstrap, loadSummary]
   );
 
   const handleClearRealSlots = useCallback(
@@ -402,19 +446,20 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         days: RealDayIndexRow[];
         rollingHistory: RollingRealHistorySummary;
       };
-      setSelectedRealDay(saved.day);
-      setRealDaysSummary((prev) =>
-        prev
-          ? {
-              ...prev,
-              todayRecord: saved.day.dateKey === prev.todayDateKey ? saved.day : prev.todayRecord,
-              days: saved.days,
-              rollingHistory: saved.rollingHistory,
-            }
-          : prev
-      );
+      updateSelectedRealDay(saved.day);
+      setRealDaysSummary((prev) => {
+        if (!prev) return prev;
+        const next = {
+          ...prev,
+          todayRecord: saved.day.dateKey === prev.todayDateKey ? saved.day : prev.todayRecord,
+          days: saved.days,
+          rollingHistory: saved.rollingHistory,
+        };
+        onSyncBootstrap?.(null, next);
+        return next;
+      });
     },
-    []
+    [updateSelectedRealDay, onSyncBootstrap]
   );
 
   const handleSaveDayMeta = useCallback(
@@ -434,19 +479,20 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
         days: RealDayIndexRow[];
         rollingHistory: RollingRealHistorySummary;
       };
-      setSelectedRealDay(saved.day);
-      setRealDaysSummary((prev) =>
-        prev
-          ? {
-              ...prev,
-              todayRecord: saved.day.dateKey === prev.todayDateKey ? saved.day : prev.todayRecord,
-              days: saved.days,
-              rollingHistory: saved.rollingHistory,
-            }
-          : prev
-      );
+      updateSelectedRealDay(saved.day);
+      setRealDaysSummary((prev) => {
+        if (!prev) return prev;
+        const next = {
+          ...prev,
+          todayRecord: saved.day.dateKey === prev.todayDateKey ? saved.day : prev.todayRecord,
+          days: saved.days,
+          rollingHistory: saved.rollingHistory,
+        };
+        onSyncBootstrap?.(null, next);
+        return next;
+      });
     },
-    []
+    [updateSelectedRealDay, onSyncBootstrap]
   );
 
   // 15-min countdown tick
@@ -501,7 +547,8 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     const effectiveWorkToday = Math.max(workDoneTodayHours, todayRealStats?.workHours ?? 0);
     const effectivePracticeToday = Math.max(practiceDoneTodayHours, todayRealStats?.practiceHours ?? 0);
 
-    const estMacro = macroWillKnown ? borgToPct(macroWillBorg) : 12;
+    const isUnclippedAdvisor = (config.morningCapMode ?? 'auto_db') !== 'sim_coma';
+    const estMacro = macroWillKnown ? borgToPct(macroWillBorg) : isUnclippedAdvisor ? 65 : 12;
     const st = createInitialState(config, {
       initialHabit: 0.08,
       initialDopamineHabit: dna.initialDopamineHabit,
@@ -516,17 +563,25 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     });
 
     const restedCap = computeRestedDailyWillCap(st.habit, config, st.dopamineHabit);
-    st.dailyWillCap = computeDailyWillCap(
-      st.habit,
-      st.cnsComa,
-      rollingHistory.rollingSleepHours7d || dna.avgSleepHours,
-      st.burnout,
-      config,
-      st.dopamineHabit,
-      st.macroWill
-    );
+    if (isUnclippedAdvisor) {
+      // Pure 0–10 subjective feeling from 100% (no arbitrary 30% cut!). Auto-ceiling applies only once DB calibrates it.
+      st.cnsComa = false;
+      const autoRatio = config.morningCapMode === 'auto_db' ? (config.autoMorningCapRatio ?? 1.0) : 1.0;
+      st.dailyWill = (dailyWillBorg / 10) * restedCap;
+      st.dailyWillCap = Math.max(st.dailyWill, restedCap * autoRatio);
+    } else {
+      st.dailyWillCap = computeDailyWillCap(
+        st.habit,
+        st.cnsComa,
+        rollingHistory.rollingSleepHours7d || dna.avgSleepHours,
+        st.burnout,
+        config,
+        st.dopamineHabit,
+        st.macroWill
+      );
+      st.dailyWill = Math.min(st.dailyWillCap, (dailyWillBorg / 10) * restedCap);
+    }
     st.energy = borgToPct(energyBorg);
-    st.dailyWill = Math.min(st.dailyWillCap, (dailyWillBorg / 10) * restedCap);
     st.resistance = borgToPct(resistanceBorg);
     st.craving = borgToPct(cravingBorg);
     st.mood = borgToPct(moodBorg);
@@ -563,17 +618,17 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     } else if (borgToPct(moodBorg) < 30) {
       rationaleRu = `Острая грусть или злость (${moodBorg.toFixed(1)}/10) — практика сейчас жжёт волю в ×1.7 раза быстрее. Оптимальный ход: сбросить состояние через тихий отдых или сон.`;
     } else if (burnIntensityBorg >= 7.0) {
-      rationaleRu = `Жжение бака ${burnIntensityBorg.toFixed(1)}/10 — высокий риск срыва в YouTube и овердрафта ×2.2. Сними перегрев сейчас, чтобы спасти большой резерв ЦНС.`;
-    } else if (st.cnsComa && workDoneTodayHours < config.dailyWorkTargetHours - 0.1) {
-      rationaleRu = `Режим выхода из комы ЦНС (малый бак ~${Math.round((st.dailyWillCap / Math.max(1, restedCap)) * 100)}% от нормы): закрывай ровно ${config.dailyWorkTargetHours} ч работы без штурмов, остальное время восстанавливайся.`;
+      rationaleRu = `Жжение бака ${burnIntensityBorg.toFixed(1)}/10 — высокий риск срыва в YouTube и овердрафта ×2.2. Сними перегрев сейчас, чтобы не слить ресурс.`;
+    } else if (dailyWillBorg <= 3.0 && effectiveWorkToday < config.dailyWorkTargetHours - 0.1) {
+      rationaleRu = `Твой субъективный бак сейчас ${dailyWillBorg.toFixed(1)}/10 (${Math.round(dailyWillBorg * 10)}%): закрывай обязательную норму ${config.dailyWorkTargetHours} ч работы спокойно без штурмов, остальное время восстанавливайся.`;
     } else if (recommendedAction === ActionId.CHORES || recommendedAction === ActionId.PULSE_CHORES) {
       rationaleRu = `Сытость ≤ 50% — самое время закрыть приём пищи (30 мин), чтобы не провалиться по энергии на вечернем слоте.`;
     } else if (recommendedAction === ActionId.CHEAP_DOPAMINE) {
       rationaleRu = `Тяга на пределе — короткий контролируемый слот 15 мин выгоднее, чем многочасовой неконтролируемый загул.`;
     } else if (recommendedAction === ActionId.PRACTICE_DEEP || recommendedAction === ActionId.PULSE_WORK) {
-      rationaleRu = `Запас малого бака (${dailyWillBorg.toFixed(1)}/10) и умеренное жжение (${burnIntensityBorg.toFixed(1)}/10) позволяют набить слот практики без кредита в большой резерв.`;
+      rationaleRu = `Субъективный бак ${dailyWillBorg.toFixed(1)}/10 (${Math.round(dailyWillBorg * 10)}%) и умеренное жжение (${burnIntensityBorg.toFixed(1)}/10) позволяют спокойно взять этот слот без овердрафта.`;
     } else {
-      rationaleRu = `Оценка ценности состояния V(s) = ${ev.value.toFixed(1)}: этот ход даёт максимум часов на дистанции до 2 000 ч при твоих текущих баках.`;
+      rationaleRu = `Оценка ценности состояния V(s) = ${ev.value.toFixed(1)}: этот ход даёт максимум часов на дистанции до 2 000 ч при твоих текущих ощущениях (${dailyWillBorg.toFixed(1)}/10).`;
     }
 
     const lookahead: ActionId[] = [];
@@ -621,7 +676,39 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
     setActualActionId(liveAdvisor.actionId);
     setSecondsLeft(FIFTEEN_MIN_SEC);
     setTimerRunning(true);
-    setSaveFeedback(`Запущен слот 15:00 — «${liveAdvisor.meta.labelRu}». Через 15 мин отметь ощущения ниже.`);
+    setSaveFeedback(`Выбран Совет Мастера: «${liveAdvisor.meta.labelRu}» · таймер 15:00 запущен.`);
+  };
+
+  const handleQuickStampCurrentSlot = async (chosenAction: ActionId) => {
+    const now = new Date();
+    const curSlot = Math.max(0, Math.min(95, Math.floor((now.getHours() * 60 + now.getMinutes()) / 15)));
+    const todayKey = realDaysSummary?.todayDateKey ?? getTodayDateKey(now);
+    setActualActionId(chosenAction);
+    try {
+      await handleSaveBatchSlots({
+        dateKey: todayKey,
+        slotIndices: [curSlot],
+        actionId: chosenAction,
+        wakeTimeHm,
+        startBorg: {
+          energyBorg,
+          dailyWillBorg,
+          burnBorg: burnIntensityBorg,
+          moodBorg,
+        },
+        endBorg: {
+          energyBorg,
+          dailyWillBorg,
+          burnBorg: burnIntensityBorg,
+          moodBorg,
+        },
+      });
+      setSaveFeedback(
+        `Слот ${slotIndexToHm(curSlot)} сегодня записан как «${ACTION_META[chosenAction].labelRu}» (доступен в Колонии → Мой реальный день).`
+      );
+    } catch {
+      // Error already shown via apiError
+    }
   };
 
   const handleSelectQuestRow = (quest: DailyCalibrationQuest) => {
@@ -1000,49 +1087,63 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
 
       {/* Main 2-Column Desktop Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left 4 Columns: Modular Protocol Picker (Pick 1-2 up to 5h) + Closed-Loop Calibration */}
+        {/* Left 4 Columns: Calibration Strategy + Auto-Tank Physics + 2 Optional Reference Probes */}
         <aside className="lg:col-span-4 space-y-4">
-          <section className="bg-[#131A26] border border-[#232E42] rounded-lg overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#1E293B] space-y-1">
-              <div className="flex items-baseline justify-between gap-2">
-                <h2 className="text-sm font-semibold text-[#F8FAFC]">Модули на выбор (1–2 в день)</h2>
-                <span className="text-[11px] font-mono tabular-nums text-[#38BDF8]">лимит ≤ 5.0 ч</span>
-              </div>
-              <p className="text-[11px] text-[#94A3B8] leading-snug">
-                Все 5 подряд делать не надо (они под разные состояния): например, 3 ч со Штурманом + 2 ч статики = ровно 5 ч.
-              </p>
-            </div>
-
-            <div className="divide-y divide-[#1E293B]">{coreQuests.map(renderQuestCard)}</div>
-
-            {fallbackQuests.length > 0 && (
-              <div className="border-t border-[#232E42] bg-[#0E141F]">
-                <div className="px-4 py-2 text-[11px] font-medium text-[#94A3B8] border-b border-[#1E293B]">
-                  Запасной логгер (не цель дня — включай только при срыве)
-                </div>
-                <div className="divide-y divide-[#1E293B]">{fallbackQuests.map(renderQuestCard)}</div>
-              </div>
-            )}
-          </section>
-
-          {/* Closed-Loop Physics Calibration Card */}
+          {/* Closed-Loop Physics & Auto-Tank Calibration Card (Primary Everyday Method!) */}
           <section className="bg-[#131A26] border border-[#232E42] rounded-lg p-4 space-y-3">
             <div className="flex items-baseline justify-between gap-2">
-              <h2 className="text-sm font-semibold text-[#F8FAFC]">Подгонка физики под твою ЦНС</h2>
+              <h2 className="text-sm font-semibold text-[#F8FAFC]">Авто-калибровка физики и бака</h2>
               <span className="text-[11px] font-mono tabular-nums text-[#38BDF8] shrink-0">
-                пар: {calibration.totalPairs}
+                интервалов: {calibration.totalPairs}
               </span>
             </div>
 
+            <p className="text-xs text-[#94A3B8] leading-snug">
+              <strong className="text-[#E2E8F0]">Основной способ (90% точности):</strong> просто отмечай реальный день по 15 мин (вживую или выделяя пропущенные слоты ЛКМ). Спец-тесты каждый день не нужны — ИИ сам считает ёмкость и потолок твоего бака по расходу на обычной работе, пульсе и отдыхе.
+            </p>
+
+            {/* Real-time Database Metrics for Standard Actions & Morning Tank */}
+            <div className="grid grid-cols-2 gap-2 pt-1 text-xs">
+              <div className="bg-[#0B0F17] border border-[#1E293B] rounded p-2.5">
+                <div className="text-[11px] text-[#94A3B8]">Станд. работа/пульс</div>
+                <div className="mt-0.5 font-mono tabular-nums font-semibold text-[#F8FAFC]">
+                  {calibration.standardActionPairs} интерв.
+                </div>
+              </div>
+              <div className="bg-[#0B0F17] border border-[#1E293B] rounded p-2.5">
+                <div className="text-[11px] text-[#94A3B8]">Оценка 100% бака</div>
+                <div className="mt-0.5 font-mono tabular-nums font-semibold text-[#F59E0B]">
+                  {calibration.estimatedFullTankHours !== null
+                    ? `≈ ${calibration.estimatedFullTankHours} ч`
+                    : 'копим базу'}
+                </div>
+              </div>
+              <div className="bg-[#0B0F17] border border-[#1E293B] rounded p-2.5">
+                <div className="text-[11px] text-[#94A3B8]">Потолок утра (авто)</div>
+                <div className="mt-0.5 font-mono tabular-nums font-semibold text-[#10B981]">
+                  {Math.round(calibration.autoMorningCapRatio * 100)}%{' '}
+                  <span className="text-[10px] text-[#64748B] font-normal">
+                    ({calibration.wakeReadingsCount >= 2 ? `${calibration.wakeReadingsCount} дн.` : 'чистые 100%'})
+                  </span>
+                </div>
+              </div>
+              <div className="bg-[#0B0F17] border border-[#1E293B] rounded p-2.5">
+                <div className="text-[11px] text-[#94A3B8]">Размечено сегодня</div>
+                <div className="mt-0.5 font-mono tabular-nums font-semibold text-[#38BDF8]">
+                  {selectedRealDay.stats.loggedHours.toFixed(2)} ч
+                </div>
+              </div>
+            </div>
+
             {calibration.findingsRu.length > 0 ? (
-              <ul className="space-y-1 text-xs text-[#CBD5E1] leading-snug">
+              <ul className="space-y-1 text-xs text-[#CBD5E1] leading-snug pt-1 border-t border-[#1E293B]">
                 {calibration.findingsRu.map((line, i) => (
                   <li key={i}>• {line}</li>
                 ))}
               </ul>
             ) : (
-              <p className="text-xs text-[#94A3B8] leading-snug">
-                Сделай минимум 2 чек-ина подряд в одной сессии (интервал ≤ 45 мин) — симулятор сам вычислит твой реальный расход и восстановление воли.
+              <p className="text-[11px] text-[#64748B] leading-snug">
+                Начни с 0–10 по внутренним ощущениям утром (хоть 10/10, хоть 5/10 — без искусственной 30% обрезки). После 2+ подряд идущих замеров или блока «Начало → Конец» на таймлайне появится расчёт твоей ёмкости.
               </p>
             )}
 
@@ -1052,11 +1153,11 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                 disabled={Object.keys(calibration.suggestedPatch).length === 0}
                 onClick={() => {
                   onApplyCalibratedPhysics(calibration.suggestedPatch);
-                  setSaveFeedback('Физика симулятора обновлена по твоим 15-мин замерам.');
+                  setSaveFeedback('Физика и ёмкость бака обновлены по накопленным замерам.');
                 }}
                 className="px-3 py-1.5 text-xs font-medium rounded-md border border-[#2A3B56] text-[#E2E8F0] hover:bg-[#1E293B] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
               >
-                Применить
+                Применить физику
               </button>
               <button
                 type="button"
@@ -1068,11 +1169,44 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
               </button>
             </div>
           </section>
+
+          {/* 2 Optional Clean Reference Probes (Only Critical Isolated Tests Beyond Everyday Logging) */}
+          <section className="bg-[#131A26] border border-[#232E42] rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#1E293B] space-y-1">
+              <div className="flex items-baseline justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[#F8FAFC]">2 реперных теста (разово, по желанию)</h2>
+                <span className="text-[11px] font-mono tabular-nums text-[#38BDF8]">по 1.5–2 ч</span>
+              </div>
+              <p className="text-[11px] text-[#94A3B8] leading-snug">
+                Помимо обычной разметки дня полезно всего 1–2 раза снять два «чистых» края без примеси быта: чистую статику и чистую практику.
+              </p>
+            </div>
+
+            <div className="divide-y divide-[#1E293B]">{referenceProbeQuests.map(renderQuestCard)}</div>
+
+            {/* Collapsible Everyday / Fallback Session Modes */}
+            <div className="border-t border-[#232E42] bg-[#0E141F]">
+              <button
+                type="button"
+                onClick={() => setShowOtherProtocols((v) => !v)}
+                className="w-full px-4 py-2.5 flex items-center justify-between text-xs text-[#94A3B8] hover:text-white transition-colors cursor-pointer"
+              >
+                <span>Ежедневные режимы сессий (Штурман D-02, Щадящий D-01, лог срыва)</span>
+                {showOtherProtocols ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+              {showOtherProtocols && (
+                <div className="divide-y divide-[#1E293B] border-t border-[#1E293B]">
+                  {everydayModeQuests.map(renderQuestCard)}
+                  {fallbackQuests.map(renderQuestCard)}
+                </div>
+              )}
+            </div>
+          </section>
         </aside>
 
-        {/* Right 8 Columns: Live 206y Advisor + Fast Check-In + Journal */}
+        {/* Right 8 Columns: Live 206y Advisor + Action Choice Menu + 96-Slot LMB Timeline + Fast Check-In */}
         <div className="lg:col-span-8 space-y-4">
-          {/* Primary Focal Anchor: Live 206-Year PPO Advisor */}
+          {/* Primary Focal Anchor: Live 206-Year PPO Advisor + Explicit Action Choice Menu */}
           <section className="bg-[#131A26] border border-[#2A3B56] rounded-lg p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="space-y-1.5 min-w-0 flex-1">
@@ -1080,6 +1214,10 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                   <span className="font-semibold text-[#38BDF8]">Совет Мастера (206 вирт. лет)</span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">V(s) = {liveAdvisor.criticValue.toFixed(1)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono tabular-nums text-[#F59E0B]">
+                    бак {dailyWillBorg.toFixed(1)}/10 ({Math.round(dailyWillBorg * 10)}%)
+                  </span>
                   {liveAdvisor.stateLabel && (
                     <>
                       <span aria-hidden="true">·</span>
@@ -1104,17 +1242,94 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
                 <p className="text-sm text-[#CBD5E1] leading-relaxed">{liveAdvisor.rationaleRu}</p>
               </div>
 
-              <button
-                type="button"
-                onClick={handleAcceptAdvisorMove}
-                className="px-4 py-2 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                Принять ход · старт 15м
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  data-testid="accept-master-advice-btn"
+                  onClick={handleAcceptAdvisorMove}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Выбрать Совет Мастера · 15м
+                </button>
+                {onOpenColonyRealMode && (
+                  <button
+                    type="button"
+                    onClick={onOpenColonyRealMode}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#0B0F17] border border-[#232E42] text-[#CBD5E1] hover:text-white transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Eye className="w-3.5 h-3.5 text-[#10B981]" />
+                    В Колонии
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Explicit Action Choice Menu: Pick Master's Move or Any Action Yourself + 1-Click Stamp Current 15m Slot */}
+            <div
+              className="bg-[#0B0F17] border border-[#1E293B] rounded-lg p-3.5 space-y-2.5"
+              data-testid="action-choice-menu"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-[#F8FAFC]">
+                  Меню выбора действия:{' '}
+                  <span style={{ color: ACTION_META[actualActionId].color }}>
+                    {ACTION_META[actualActionId].labelRu}
+                  </span>
+                  {actualActionId === liveAdvisor.actionId && (
+                    <span className="ml-1.5 text-[11px] font-mono text-[#38BDF8]">(★ совпадает с Мастером)</span>
+                  )}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="stamp-current-slot-btn"
+                    onClick={() => void handleQuickStampCurrentSlot(actualActionId)}
+                    className="px-2.5 py-1 text-[11px] font-semibold rounded bg-[#10B981] text-[#0B0F17] hover:bg-[#34D399] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Отметить текущий 15м слот этим действием
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                {Array.from({ length: NUM_ACTIONS }, (_, id) => {
+                  const actId = id as ActionId;
+                  const m = ACTION_META[actId];
+                  const isChosen = actualActionId === actId;
+                  const isMaster = liveAdvisor.actionId === actId;
+                  return (
+                    <button
+                      key={actId}
+                      type="button"
+                      data-testid={`choose-action-${actId}`}
+                      onClick={() => setActualActionId(actId)}
+                      className={`flex items-center justify-between gap-2 px-2.5 py-2 text-xs rounded-md border text-left transition-colors cursor-pointer ${
+                        isChosen
+                          ? 'bg-[#172234] border-[#38BDF8] text-white font-semibold'
+                          : isMaster
+                            ? 'bg-[#111C2D] border-[#38BDF8]/50 text-[#E2E8F0] hover:border-[#38BDF8]'
+                            : 'bg-[#131A26] border-[#1E293B] text-[#CBD5E1] hover:text-white hover:border-[#2A3B56]'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                        <span
+                          className="w-2.5 h-2.5 rounded-xs shrink-0"
+                          style={{ backgroundColor: m.color }}
+                        />
+                        <span className="truncate">{m.shortRu}</span>
+                      </span>
+                      {isMaster && (
+                        <span className="text-[10px] font-mono text-[#38BDF8] shrink-0">★ Мастер</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             {/* Top-3 Probabilities + 2-Hour Lookahead */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-[#1E293B]">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-[#1E293B]">
               <div className="space-y-1.5">
                 <div className="text-xs text-[#94A3B8]">Топ-3 варианта на ближайшие 15 мин</div>
                 <div className="space-y-1.5">
@@ -1163,7 +1378,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
             </div>
           </section>
 
-          {/* 96-Slot Real-Day Retroactive Multi-Block Timeline & Multi-Day Git-Tracked Statistics */}
+          {/* 96-Slot Real-Day LMB Drag-Select Timeline & Multi-Day Git-Tracked Statistics */}
           <RealDayTimelineCard
             todayDateKey={realDaysSummary?.todayDateKey ?? getTodayDateKey()}
             selectedDay={selectedRealDay}
@@ -1171,6 +1386,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
             rollingHistory={rollingHistory}
             wakeTimeHm={wakeTimeHm}
             avgSleepHours={dna.avgSleepHours}
+            recommendedActionId={liveAdvisor.actionId}
             defaultBorg={{
               energyBorg,
               dailyWillBorg,
@@ -1362,7 +1578,7 @@ export const DailyQuestsView: React.FC<DailyQuestsViewProps> = ({
 
               <BorgSliderField
                 id="borg-daily-will"
-                label="2. Малый бак воли на сегодня («сколько ещё потяну без тошноты»)"
+                label="2. Малый бак воли по ощущениям (0–10 от своих 100%, без искусственной 30% обрезки)"
                 value={dailyWillBorg}
                 anchors={DAILY_WILL_ANCHORS}
                 accentColor="#F59E0B"

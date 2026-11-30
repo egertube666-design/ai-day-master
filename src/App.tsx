@@ -6,15 +6,32 @@ import {
   PhysicsConfig,
   SerializedModel,
   SimState,
+  TICKS_PER_DAY,
 } from './sim/types';
 import { buildFallbackDNA, calibrateFromSttCsv } from './sim/csvParser';
-import { ExperimentsSummaryResponse } from './sim/experiments';
-import { RealDaysSummaryResponse } from './sim/realDays';
-import { createInitialState, createRng, RngFn, stepEnvironment } from './sim/lifeEnv';
+import { ExperimentsSummaryResponse, getTodayDateKey } from './sim/experiments';
+import {
+  computeRollingHistoryFromRealDays,
+  createEmptyRealDay,
+  RealDayRecord,
+  RealDaysSummaryResponse,
+} from './sim/realDays';
+import {
+  computeDailyWillCap,
+  createInitialState,
+  createRng,
+  RngFn,
+  stepEnvironment,
+} from './sim/lifeEnv';
 import { MaskablePPOAgent, selectHeroicBlitzAction, validateSerializedModel } from './rl/ppo';
 import { PRETRAINED_CHECKPOINTS } from './rl/pretrainedModels';
 import type { WorkerInboundMessage, WorkerOutboundMessage } from './rl/trainer.worker';
-import { BrainPresetId, ColonyView } from './components/ColonyView';
+import {
+  BrainPresetId,
+  ColonyMode,
+  ColonyView,
+  SimDaySnapshotEntry,
+} from './components/ColonyView';
 import { DailyQuestsView } from './components/DailyQuestsView';
 
 type TabId = 'colony' | 'quests';
@@ -25,19 +42,55 @@ const TABS: { id: TabId; label: string }[] = [
 ];
 
 const CUSTOM_MODEL_STORAGE_KEY = 'chronos-twin-custom-ppo-v8';
+const MAX_SIM_HISTORY_DAYS = 10;
+
+const APP_DEFAULT_CONFIG: PhysicsConfig = {
+  ...DEFAULT_PHYSICS_CONFIG,
+  morningCapMode: 'auto_db',
+  autoMorningCapRatio: 1.0,
+};
 
 function buildInitialTwinState(cfg: PhysicsConfig, dnaData: CalibratedDNA): SimState {
   const wakeHour = (dnaData.preferredSleepStartHour + dnaData.avgSleepHours) % 24;
+  const isSimComa = (cfg.morningCapMode ?? 'auto_db') === 'sim_coma';
   return createInitialState(cfg, {
     initialHabit: 0.08,
     initialDopamineHabit: dnaData.initialDopamineHabit,
-    initialMacroWill: 12,
+    initialMacroWill: isSimComa ? 12 : 65,
     startHour: wakeHour,
     preFillMorningSleep: {
       bedHour: dnaData.preferredSleepStartHour,
       sleepHours: dnaData.avgSleepHours,
     },
   });
+}
+
+function buildInitialHistoryFromState(st: SimState): SimDaySnapshotEntry[] {
+  const snaps: (SimState | null)[] = Array(TICKS_PER_DAY).fill(null);
+  snaps[st.tickInDay] = st;
+  return [{ day: st.day, snapshots: snaps }];
+}
+
+function appendStatesToHistory(
+  prevHistory: SimDaySnapshotEntry[],
+  states: SimState[]
+): SimDaySnapshotEntry[] {
+  if (states.length === 0) return prevHistory;
+  const map = new Map<number, (SimState | null)[]>();
+  for (const entry of prevHistory) {
+    map.set(entry.day, entry.snapshots.slice());
+  }
+  for (const st of states) {
+    let arr = map.get(st.day);
+    if (!arr) {
+      arr = Array(TICKS_PER_DAY).fill(null);
+      map.set(st.day, arr);
+    }
+    arr[st.tickInDay] = st;
+  }
+  const sortedDays = Array.from(map.keys()).sort((a, b) => a - b);
+  const keptDays = sortedDays.slice(Math.max(0, sortedDays.length - MAX_SIM_HISTORY_DAYS));
+  return keptDays.map((d) => ({ day: d, snapshots: map.get(d)! }));
 }
 
 function loadSavedCustomModel(): SerializedModel | null {
@@ -53,22 +106,26 @@ function loadSavedCustomModel(): SerializedModel | null {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('colony');
+  const [colonyMode, setColonyMode] = useState<ColonyMode>('sim');
   const [dna, setDna] = useState<CalibratedDNA>(() => buildFallbackDNA());
-  const [config, setConfig] = useState<PhysicsConfig>(() => ({ ...DEFAULT_PHYSICS_CONFIG }));
+  const [config, setConfig] = useState<PhysicsConfig>(() => ({ ...APP_DEFAULT_CONFIG }));
 
   // Neural brains
   const [customModel, setCustomModel] = useState<SerializedModel | null>(() => loadSavedCustomModel());
   const [selectedBrain, setSelectedBrain] = useState<BrainPresetId>('master');
 
-  // Colony playback state — starts at user's CSV wake-up (~13:00 after 04:00–13:00 sleep) in real Nov-29 CNS Coma state
+  // Colony playback state + multi-day 96-slot snapshot history for rollback/scrubbing
   const [simState, setSimState] = useState<SimState>(() =>
-    buildInitialTwinState(DEFAULT_PHYSICS_CONFIG, buildFallbackDNA())
+    buildInitialTwinState(APP_DEFAULT_CONFIG, buildFallbackDNA())
+  );
+  const [simHistoryDays, setSimHistoryDays] = useState<SimDaySnapshotEntry[]>(() =>
+    buildInitialHistoryFromState(buildInitialTwinState(APP_DEFAULT_CONFIG, buildFallbackDNA()))
   );
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [speed, setSpeed] = useState<1 | 10 | 60>(1);
   const simRngRef = useRef<RngFn>(createRng(2026));
 
-  // Background Web Worker PPO fine-tuning state (runs seamlessly without switching tabs)
+  // Background Web Worker PPO fine-tuning state
   const workerRef = useRef<Worker | null>(null);
   const [isTraining, setIsTraining] = useState<boolean>(false);
   const [trainProgress, setTrainProgress] = useState<{ completed: number; total: number }>({
@@ -78,6 +135,29 @@ export default function App() {
   const [workerError, setWorkerError] = useState<string | null>(null);
   const [bootstrapExperiments, setBootstrapExperiments] = useState<ExperimentsSummaryResponse | null>(null);
   const [bootstrapRealDays, setBootstrapRealDays] = useState<RealDaysSummaryResponse | null>(null);
+
+  // Shared real-day record + in-memory cache so Colony ("Мой реальный день") and Quests stay in sync
+  const [selectedRealDay, setSelectedRealDay] = useState<RealDayRecord>(() =>
+    createEmptyRealDay(getTodayDateKey())
+  );
+  const realDaysCacheRef = useRef<Map<string, RealDayRecord>>(new Map());
+
+  const handleUpdateSharedRealDay = useCallback((day: RealDayRecord) => {
+    realDaysCacheRef.current.set(day.dateKey, day);
+    setSelectedRealDay(day);
+  }, []);
+
+  const handleSelectRealDate = useCallback(async (dateKey: string) => {
+    const cached = realDaysCacheRef.current.get(dateKey);
+    if (cached) {
+      setSelectedRealDay(cached);
+    }
+    const res = await fetch(`/api/real-days/day/${encodeURIComponent(dateKey)}`);
+    if (!res.ok) throw new Error('Не удалось загрузить день');
+    const data = (await res.json()) as { day: RealDayRecord };
+    realDaysCacheRef.current.set(data.day.dateKey, data.day);
+    setSelectedRealDay(data.day);
+  }, []);
 
   // Single unified HTTP request on mount (/api/bootstrap): loads CSV DNA + experiments + 96-slot real days at once
   useEffect(() => {
@@ -104,6 +184,11 @@ export default function App() {
           }
           if (payload.realDays) {
             setBootstrapRealDays(payload.realDays);
+            realDaysCacheRef.current.set(
+              payload.realDays.todayRecord.dateKey,
+              payload.realDays.todayRecord
+            );
+            setSelectedRealDay(payload.realDays.todayRecord);
           }
         }
       )
@@ -145,45 +230,52 @@ export default function App() {
     return PRETRAINED_CHECKPOINTS.master.name;
   }, [selectedBrain, customModel]);
 
-  // Single 15-min step executor
+  // Single or multi 15-min step executor + snapshot recorder
   const advanceTicks = useCallback(
     (tickCount: number) => {
       setSimState((prev) => {
         let cur = prev;
+        const stepped: SimState[] = [];
         for (let i = 0; i < tickCount; i++) {
           const action = colonyAgent
             ? colonyAgent.evaluate(cur, config, dna, simRngRef.current, false).action
             : selectHeroicBlitzAction(cur, config, dna);
           const res = stepEnvironment(cur, action, config, dna, simRngRef.current);
           cur = res.state;
+          stepped.push(cur);
         }
+        setSimHistoryDays((prevHist) => appendStatesToHistory(prevHist, stepped));
         return cur;
       });
     },
     [colonyAgent, config, dna]
   );
 
-  // Simulation playback interval (active only when playing & on Colony tab)
+  // Simulation playback interval (active only when playing in Sim mode on Colony tab)
   useEffect(() => {
-    if (!isPlaying || activeTab !== 'colony') return;
+    if (!isPlaying || activeTab !== 'colony' || colonyMode !== 'sim') return;
     const intervalMs = speed === 1 ? 650 : speed === 10 ? 130 : 45;
     const ticksPerBeat = speed === 60 ? 3 : 1;
     const timer = window.setInterval(() => {
       advanceTicks(ticksPerBeat);
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [isPlaying, speed, activeTab, advanceTicks]);
+  }, [isPlaying, speed, activeTab, colonyMode, advanceTicks]);
 
   const handleResetSim = useCallback(() => {
     simRngRef.current = createRng(2026);
-    setSimState(buildInitialTwinState(config, dna));
+    const initial = buildInitialTwinState(config, dna);
+    setSimState(initial);
+    setSimHistoryDays(buildInitialHistoryFromState(initial));
   }, [config, dna]);
 
   const handleSelectBrain = useCallback(
     (id: BrainPresetId) => {
       setSelectedBrain(id);
       simRngRef.current = createRng(2026);
-      setSimState(buildInitialTwinState(config, dna));
+      const initial = buildInitialTwinState(config, dna);
+      setSimState(initial);
+      setSimHistoryDays(buildInitialHistoryFromState(initial));
     },
     [config, dna]
   );
@@ -259,7 +351,35 @@ export default function App() {
   );
 
   const handleUpdateConfig = useCallback((patch: Partial<PhysicsConfig>) => {
-    setConfig((prev) => ({ ...prev, ...patch }));
+    setConfig((prev) => {
+      const next = { ...prev, ...patch };
+      if (patch.morningCapMode !== undefined || patch.autoMorningCapRatio !== undefined || patch.baseWillpowerCap !== undefined) {
+        setSimState((cur) => {
+          const isComaMode = (next.morningCapMode ?? 'auto_db') === 'sim_coma';
+          const nextMacro = isComaMode ? Math.min(cur.macroWill, 18) : Math.max(cur.macroWill, 65);
+          const nextComa = isComaMode ? nextMacro < next.comaEnterThreshold : false;
+          const prevCap = Math.max(1, cur.dailyWillCap);
+          const fillRatio = Math.max(0, Math.min(1, cur.dailyWill / prevCap));
+          const nextCap = computeDailyWillCap(
+            cur.habit,
+            nextComa,
+            cur.sleepLastNightHours,
+            cur.burnout,
+            next,
+            cur.dopamineHabit,
+            nextMacro
+          );
+          return {
+            ...cur,
+            macroWill: nextMacro,
+            cnsComa: nextComa,
+            dailyWillCap: nextCap,
+            dailyWill: Number((nextCap * fillRatio).toFixed(2)),
+          };
+        });
+      }
+      return next;
+    });
   }, []);
 
   const handleUploadCsv = useCallback(
@@ -272,7 +392,9 @@ export default function App() {
       setDna(calibrated);
       setConfig(nextCfg);
       simRngRef.current = createRng(2026);
-      setSimState(buildInitialTwinState(nextCfg, calibrated));
+      const initial = buildInitialTwinState(nextCfg, calibrated);
+      setSimState(initial);
+      setSimHistoryDays(buildInitialHistoryFromState(initial));
     },
     [config]
   );
@@ -289,6 +411,15 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [customModel]);
+
+  const rollingHistory = useMemo(
+    () =>
+      bootstrapRealDays?.rollingHistory ??
+      computeRollingHistoryFromRealDays([], dna.avgSleepHours),
+    [bootstrapRealDays?.rollingHistory, dna.avgSleepHours]
+  );
+
+  const todayDateKey = bootstrapRealDays?.todayDateKey ?? getTodayDateKey();
 
   return (
     <div className="min-h-screen bg-[#0B0F17] text-[#E2E8F0] flex flex-col">
@@ -364,7 +495,10 @@ export default function App() {
 
         {activeTab === 'colony' && (
           <ColonyView
+            colonyMode={colonyMode}
+            onChangeColonyMode={setColonyMode}
             state={simState}
+            simHistoryDays={simHistoryDays}
             config={config}
             dna={dna}
             isPlaying={isPlaying}
@@ -373,11 +507,19 @@ export default function App() {
             hasCustomModel={customModel !== null}
             activeModelName={activeColonyBrainLabel}
             onTogglePlay={() => setIsPlaying((p) => !p)}
+            onPausePlay={() => setIsPlaying(false)}
             onChangeSpeed={setSpeed}
             onStepOnce={() => advanceTicks(1)}
             onResetSim={handleResetSim}
             onSelectBrain={handleSelectBrain}
+            onUpdateConfig={handleUpdateConfig}
             onUploadCsv={handleUploadCsv}
+            todayDateKey={todayDateKey}
+            realDayRecord={selectedRealDay}
+            realDaysList={bootstrapRealDays?.days ?? []}
+            rollingHistory={rollingHistory}
+            onSelectRealDate={handleSelectRealDate}
+            onOpenQuestsTab={() => setActiveTab('quests')}
           />
         )}
 
@@ -390,14 +532,24 @@ export default function App() {
             trainProgress={trainProgress}
             initialExperiments={bootstrapExperiments}
             initialRealDays={bootstrapRealDays}
+            sharedRealDay={selectedRealDay}
+            onChangeSharedRealDay={handleUpdateSharedRealDay}
+            onSelectSharedRealDate={handleSelectRealDate}
+            onOpenColonyRealMode={() => {
+              setColonyMode('real');
+              setActiveTab('colony');
+            }}
             onSyncBootstrap={(exp, rd) => {
               if (exp) setBootstrapExperiments(exp);
-              if (rd) setBootstrapRealDays(rd);
+              if (rd) {
+                setBootstrapRealDays(rd);
+                realDaysCacheRef.current.set(rd.todayRecord.dateKey, rd.todayRecord);
+              }
             }}
             onApplyCalibratedPhysics={handleUpdateConfig}
             onRetrainWithCalibratedPhysics={(patch) => {
               const nextConfig = { ...config, ...patch };
-              setConfig(nextConfig);
+              handleUpdateConfig(patch);
               handleStartTraining('warm_start', 60, nextConfig);
             }}
           />

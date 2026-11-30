@@ -75,12 +75,21 @@ export function computeDailyWillCap(
   // Sleep deprivation cuts morning willpower cap sharply (anti-cheat #1: Sleepless Zombie)
   const sleepFactor = clamp(sleepLastNightHours / 7.5, 0.35, 1.05);
   const burnoutFactor = burnout >= 70 ? 0.55 : 1 - (burnout / 100) * 0.25;
-  // Low Macro CNS reserve directly suppresses how full the morning small willpower tank refills:
-  // at macroWill=12% (CNS Coma), morning tank refills to ~30% of normal rested cap instead of 100%
-  const macroNorm = clamp(macroWill / 100, 0, 1);
-  const macroFactor = cnsComa
-    ? clamp(0.28 + macroNorm * 0.4, 0.28, 0.48)
-    : clamp(0.36 + macroNorm * 0.64, 0.36, 1.0);
+
+  const capMode = config.morningCapMode ?? 'sim_coma';
+  let macroFactor = 1.0;
+  if (capMode === 'unclipped_100') {
+    macroFactor = 1.0;
+  } else if (capMode === 'auto_db') {
+    // No arbitrary 30% cut: starts at 1.0 (100%) and uses database-calibrated ratio once standard actions accumulate
+    macroFactor = clamp(config.autoMorningCapRatio ?? 1.0, 0.3, 1.05);
+  } else {
+    // Virtual multi-year RL simulation coupling when no human morning Borg rating exists
+    const macroNorm = clamp(macroWill / 100, 0, 1);
+    macroFactor = cnsComa
+      ? clamp(0.28 + macroNorm * 0.4, 0.28, 0.48)
+      : clamp(0.36 + macroNorm * 0.64, 0.36, 1.0);
+  }
   return clamp(baseCap * sleepFactor * burnoutFactor * macroFactor, 8, 95);
 }
 

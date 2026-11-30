@@ -25,12 +25,13 @@ export const MOOD_BORG_ANCHORS: readonly BorgAnchor[] = [
 ];
 
 export const DAILY_WILL_ANCHORS: readonly BorgAnchor[] = [
-  { value: 0, labelRu: '0 · Ноль / тошнота от усилий', shortRu: 'Ноль' },
-  { value: 2, labelRu: '2 · На парах (только быт/отдых)', shortRu: 'На парах' },
-  { value: 3, labelRu: '3 · ~30% (утро при низкой большой воле)', shortRu: 'Кома ~30%' },
-  { value: 5, labelRu: '5 · Средний дневной запас', shortRu: 'Средне' },
-  { value: 7.5, labelRu: '7.5 · Уверенный заряд', shortRu: 'Хорошо' },
-  { value: 10, labelRu: '10 · Полный 100% утренний бак', shortRu: 'Максимум' },
+  { value: 0, labelRu: '0 · 0% — Пусто / тошнота от усилий', shortRu: '0% Пусто' },
+  { value: 2, labelRu: '2 · 20% — На донышке (только быт/отдых)', shortRu: '20%' },
+  { value: 4, labelRu: '4 · 40% — Ниже среднего', shortRu: '40%' },
+  { value: 5, labelRu: '5 · 50% — Половина бака (обычное утро)', shortRu: '50%' },
+  { value: 7, labelRu: '7 · 70% — Хороший плотный заряд', shortRu: '70%' },
+  { value: 8.5, labelRu: '8.5 · 85% — Почти полный бак', shortRu: '85%' },
+  { value: 10, labelRu: '10 · 100% — Полный максимум воли', shortRu: '100% Макс' },
 ];
 
 export const ENERGY_ANCHORS: readonly BorgAnchor[] = [
@@ -144,9 +145,9 @@ export const DAILY_CALIBRATION_QUESTS: readonly DailyCalibrationQuest[] = [
   {
     id: 'quest_coma_recovery',
     code: 'D-01',
-    titleRu: 'Выход из комы ЦНС (работа + тихий отдых)',
-    subtitleRu: '3.0 ч · 12 чек-инов · Обязательная работа без штурмов и без YouTube',
-    roleBadgeRu: 'ОСНОВА В КОМЕ',
+    titleRu: 'Щадящий режим (обязательная работа + тихий отдых)',
+    subtitleRu: '3.0 ч · 12 чек-инов · Если утром субъективный бак низкий (2–4 из 10)',
+    roleBadgeRu: 'ПРИ УСТАЛОСТИ',
     category: 'coma_recovery',
     durationHours: 3.0,
     targetCheckins: 12,
@@ -154,17 +155,17 @@ export const DAILY_CALIBRATION_QUESTS: readonly DailyCalibrationQuest[] = [
     safeInComa: true,
     defaultActionId: ActionId.CLEAN_REST,
     protocolStepsRu: [
-      'Отметь стартовый малый бак воли после подъёма (в коме ЦНС обычно ~2–3.5 из 10).',
+      'Утром оцени стартовый малый бак воли по чистым внутренним ощущениям (0–10 от своих 100%).',
       'Закрывай рабочие слоты без овердрафта до тошноты, чередуя с 15-мин чистым отдыхом.',
-      'Каждые 15 мин фиксируй, как ведёт себя жжение бака без дешёвого дофамина.',
+      'Каждые 15 мин фиксируй расход бака на стандартных действиях без дешёвого дофамина.',
     ],
-    calibratesWhatRu: 'Безопасный темп работы и восстановление малого бака в коме ЦНС',
+    calibratesWhatRu: 'Расход малого бака на стандартной работе и отдыхе в дни низкой бодрости',
   },
   {
     id: 'quest_ai_copilot_live',
     code: 'D-02',
-    titleRu: 'Жить по Штурману ИИ (3 часа в реалтайме)',
-    subtitleRu: '3.0 ч · 12 чек-инов · Выполняй ходы 206-летней PPO каждые 15 мин',
+    titleRu: 'Обычный день со Штурманом ИИ (основная калибровка)',
+    subtitleRu: '3.0 ч · 12 чек-инов · Выбирай Совет Мастера (206 лет) или своё действие каждые 15 мин',
     roleBadgeRu: 'ОСНОВНОЙ РЕЖИМ',
     category: 'ai_copilot',
     durationHours: 3.0,
@@ -173,18 +174,18 @@ export const DAILY_CALIBRATION_QUESTS: readonly DailyCalibrationQuest[] = [
     safeInComa: true,
     defaultActionId: ActionId.PULSE_WORK,
     protocolStepsRu: [
-      'Каждые 15 минут отмечай 4 шкалы состояния — Штурман сразу даёт следующий 15-мин ход.',
-      'Нажимай «Принять ход · старт 15м» (или честно отмечай, если сделал другое действие).',
-      'Все расхождения между моделью и живой ЦНС сохраняются для подгонки физики.',
+      'Утром выстави свой субъективный бак по 10-балльной шкале (например, 10/10, 7/10 или 5/10).',
+      'Выбирай «Совет Мастера (206 вирт. лет)» или отмечай реальное действие кнопкой / выделением слотов ЛКМ.',
+      'Симулятор сам посчитает реальную ёмкость бака по расходу на стандартных действиях.',
     ],
-    calibratesWhatRu: 'Точность советов 206-летнего двойника на твоём реальном дне',
+    calibratesWhatRu: '90% всей физики: расход бака на работе, пульсе, быте и точность советов Мастера',
   },
   {
     id: 'quest_zero_stimulus_2h',
     code: 'D-03',
-    titleRu: 'Тест «2 часа чистой статики» (Zero-Stimulus)',
-    subtitleRu: '2.0 ч · 8 чек-инов · Без YouTube, телефона и задач — сброс тяги',
-    roleBadgeRu: '+2Ч К ОСНОВЕ',
+    titleRu: 'Реперный тест #1: «2 часа чистой статики без экранов»',
+    subtitleRu: '2.0 ч · 8 чек-инов · Сделать 1–2 раза для чистого замера спада тяги',
+    roleBadgeRu: 'РЕПЕРНЫЙ ТЕСТ',
     category: 'baseline_control',
     durationHours: 2.0,
     targetCheckins: 8,
@@ -192,18 +193,18 @@ export const DAILY_CALIBRATION_QUESTS: readonly DailyCalibrationQuest[] = [
     safeInComa: true,
     defaultActionId: ActionId.CLEAN_REST,
     protocolStepsRu: [
-      'Убери YouTube, игры и ленты на 2 часа (чай, окно, прогулка, лежание с закрытыми глазами).',
+      'Убери YouTube, игры и ленты на 1.5–2 часа (чай, окно, прогулка, лежание с закрытыми глазами).',
       'Раз в 15 минут отмечай бодрость, малый бак, жжение/тягу и настроение.',
-      'Показывает точную минуту, когда скука ломается и дофаминовая тяга идёт вниз.',
+      'Даёт чистую скорость восстановления ПФК без примеси рабочих задач.',
     ],
-    calibratesWhatRu: 'Реальная скорость спада тяги и восстановления ПФК на чистом отдыхе',
+    calibratesWhatRu: 'Чистая скорость спада дофаминовой тяги и восстановления без экранов',
   },
   {
     id: 'quest_pure_practice_2h',
     code: 'D-04',
-    titleRu: 'Стресс-тест «2 часа практики подряд»',
-    subtitleRu: '2.0 ч · 8 чек-инов · Только вне комы ЦНС · замер ёмкости малого бака',
-    roleBadgeRu: 'ТОЛЬКО ВНЕ КОМЫ',
+    titleRu: 'Реперный тест #2: «1.5–2 часа чистой практики подряд»',
+    subtitleRu: '2.0 ч · 8 чек-инов · Сделать 1–2 раза в свежий день (утренний бак ≥ 5/10)',
+    roleBadgeRu: 'РЕПЕРНЫЙ ТЕСТ',
     category: 'stress_test',
     durationHours: 2.0,
     targetCheckins: 8,
@@ -211,11 +212,11 @@ export const DAILY_CALIBRATION_QUESTS: readonly DailyCalibrationQuest[] = [
     safeInComa: false,
     defaultActionId: ActionId.PRACTICE_DEEP,
     protocolStepsRu: [
-      'Не совмещай в один день с D-01: запускай только когда вышел из комы ЦНС.',
+      'Запускай только в ресурсный день (субъективный бак ≥ 5/10), отдельно от тяжёлой работы.',
       'Каждые 15 минут фиксируй скорость слива малого бака и рост жжения.',
-      'Останови тест сразу при тошноте или злости — это и есть твой реальный порог овердрафта.',
+      'Останови сразу при сильном трении — даёт эталонный потолок чистой практики.',
     ],
-    calibratesWhatRu: 'Реальная ёмкость малого бака воли и множитель овердрафта на практике',
+    calibratesWhatRu: 'Эталонная скорость расхода малого бака на чистой глубокой практике',
   },
   {
     id: 'quest_youtube_binge_2h',
@@ -467,8 +468,14 @@ export function computeDailyQuestsProgress(
 export interface PhysicsCalibrationResult {
   totalPairs: number;
   practicePairs: number;
+  workPairs: number;
+  standardActionPairs: number;
   restPairs: number;
   youtubePairs: number;
+  wakeReadingsCount: number;
+  estimatedFullTankHours: number | null;
+  observedMorningRatio: number | null;
+  autoMorningCapRatio: number;
   confidence: 'none' | 'early' | 'ready';
   suggestedPatch: Partial<PhysicsConfig>;
   findingsRu: string[];
@@ -477,8 +484,9 @@ export interface PhysicsCalibrationResult {
 /**
  * Closed-loop nervous-system calibration:
  * Pairs consecutive 15-minute EMA check-ins within the same session (dt <= 45 min)
- * to fit real willpower drain, zero-stimulus recovery, and YouTube craving spikes
- * back into PhysicsConfig before retraining MaskablePPO.
+ * across BOTH everyday standard actions (work, pulse, chores, rest) AND reference probes
+ * to fit real willpower drain, full-tank hours, automatic morning ceiling (no hardcoded 30% cut!),
+ * and YouTube craving spikes back into PhysicsConfig before retraining MaskablePPO.
  */
 export function calibratePhysicsFromCheckins(
   checkins: ExperimentCheckin[],
@@ -487,16 +495,30 @@ export function calibratePhysicsFromCheckins(
 ): PhysicsCalibrationResult {
   // Group by sessionId and sort chronologically
   const bySession = new Map<string, ExperimentCheckin[]>();
+  // Also track earliest check-in per calendar day to measure observed morning subjective starting level
+  const earliestByDay = new Map<string, ExperimentCheckin>();
+
   for (const c of checkins) {
     const arr = bySession.get(c.sessionId) ?? [];
     arr.push(c);
     bySession.set(c.sessionId, arr);
+
+    const dayKey = c.timestamp.slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(dayKey) && c.actualActionId !== ActionId.SLEEP) {
+      const existing = earliestByDay.get(dayKey);
+      if (!existing || c.timestamp.localeCompare(existing.timestamp) < 0) {
+        earliestByDay.set(dayKey, c);
+      }
+    }
   }
 
   const practiceWillDrops: number[] = [];
   const practiceBurns: number[] = [];
+  const workOnlyNormalizedDrops: number[] = [];
+  const allStandardNormalizedDrops: { dayKey: string; normDrop: number }[] = [];
   const restCravingDrops: number[] = [];
   const youtubeCravingSpikes: number[] = [];
+  let workPairsCount = 0;
   let totalPairs = 0;
 
   for (const list of bySession.values()) {
@@ -508,13 +530,25 @@ export function calibratePhysicsFromCheckins(
       if (Number.isFinite(dtMs) && (dtMs < 0 || dtMs > 45 * 60 * 1000)) continue;
       totalPairs++;
 
-      const willDrop = prev.dailyWillBorg - curr.dailyWillBorg; // positive = willpower drained
+      const willDrop = prev.dailyWillBorg - curr.dailyWillBorg; // positive = willpower drained on 0..10 scale
       const cravingDelta = curr.cravingBorg - prev.cravingBorg; // positive = craving spiked
       const burn = curr.burnIntensityBorg ?? curr.resistanceBorg;
+      const dayKey = curr.timestamp.slice(0, 10);
 
       if (curr.actualActionId === ActionId.PRACTICE_DEEP || curr.actualActionId === ActionId.PULSE_WORK) {
         practiceWillDrops.push(willDrop);
         practiceBurns.push(burn);
+        if (curr.actualActionId === ActionId.PULSE_WORK) {
+          workPairsCount++;
+        }
+        const weight = curr.actualActionId === ActionId.PRACTICE_DEEP ? 1.0 : 0.65;
+        allStandardNormalizedDrops.push({ dayKey, normDrop: willDrop / weight });
+      } else if (curr.actualActionId === ActionId.WORK_DEEP || curr.actualActionId === ActionId.WORK_SHALLOW) {
+        workPairsCount++;
+        const weight = curr.actualActionId === ActionId.WORK_DEEP ? 0.85 : 0.55;
+        const normDrop = willDrop / weight;
+        workOnlyNormalizedDrops.push(normDrop);
+        allStandardNormalizedDrops.push({ dayKey, normDrop });
       } else if (curr.actualActionId === ActionId.CLEAN_REST) {
         restCravingDrops.push(-cravingDelta); // positive = craving dropped
       } else if (curr.actualActionId === ActionId.CHEAP_DOPAMINE) {
@@ -525,19 +559,31 @@ export function calibratePhysicsFromCheckins(
 
   const suggestedPatch: Partial<PhysicsConfig> = {};
   const findingsRu: string[] = [];
+  let estimatedFullTankHours: number | null = null;
 
   if (practiceWillDrops.length > 0) {
     const avgDrop = practiceWillDrops.reduce((s, v) => s + v, 0) / practiceWillDrops.length;
     const avgBurn = practiceBurns.reduce((s, v) => s + v, 0) / practiceBurns.length;
-    // Reference: ~0.9 Borg drop per 15-min slot corresponds to ~38 baseWillpowerCap.
+    // Reference: ~0.9 Borg drop per 15-min slot corresponds to ~38 baseWillpowerCap (~2.8h pure practice on 10/10 tank).
     const clampedDrop = Math.max(0.35, Math.min(2.2, avgDrop > 0 ? avgDrop : 0.75));
     const estimatedCap = Math.round(Math.max(20, Math.min(60, 38 * (0.9 / clampedDrop))));
+    estimatedFullTankHours = Number((10 / (clampedDrop * 4)).toFixed(1));
     suggestedPatch.baseWillpowerCap = estimatedCap;
     if (avgBurn >= 6.5) {
       suggestedPatch.overdraftMultiplier = Number(Math.min(3.2, 2.2 + (avgBurn - 6.0) * 0.25).toFixed(2));
     }
     findingsRu.push(
-      `Практика (${practiceWillDrops.length} интерв.): ср. расход малого бака ${avgDrop.toFixed(2)}/15м, жжение ${avgBurn.toFixed(1)}/10 → ёмкость бака ${currentBaseWillpowerCap} → ${estimatedCap}.`
+      `Практика/Пульс (${practiceWillDrops.length} интерв.): ср. расход бака ${avgDrop.toFixed(2)}/15м (100% бака ≈ ${estimatedFullTankHours} ч), жжение ${avgBurn.toFixed(1)}/10 → ёмкость ${currentBaseWillpowerCap} → ${estimatedCap}.`
+    );
+  } else if (workOnlyNormalizedDrops.length > 0) {
+    // Calibrate directly from standard daily work even when 0 solo practice sessions were run!
+    const avgNormDrop = workOnlyNormalizedDrops.reduce((s, v) => s + v, 0) / workOnlyNormalizedDrops.length;
+    const clampedDrop = Math.max(0.35, Math.min(2.2, avgNormDrop > 0 ? avgNormDrop : 0.7));
+    const estimatedCap = Math.round(Math.max(20, Math.min(60, 38 * (0.9 / clampedDrop))));
+    estimatedFullTankHours = Number((10 / (clampedDrop * 0.7 * 4)).toFixed(1));
+    suggestedPatch.baseWillpowerCap = estimatedCap;
+    findingsRu.push(
+      `Стандартная работа (${workOnlyNormalizedDrops.length} интерв.): расход бака ${(clampedDrop * 0.7).toFixed(2)}/15м (100% бака ≈ ${estimatedFullTankHours} ч работы) → ёмкость ${currentBaseWillpowerCap} → ${estimatedCap}.`
     );
   }
 
@@ -557,14 +603,54 @@ export function calibratePhysicsFromCheckins(
     );
   }
 
+  // Automatic Morning Ceiling Estimation from multi-day database (NO hardcoded 30% cut!)
+  const wakeEntries = Array.from(earliestByDay.values());
+  const wakeReadingsCount = wakeEntries.length;
+  let observedMorningRatio: number | null = null;
+  let autoMorningCapRatio = 1.0; // Default 100% unclipped until multi-day data proves otherwise!
+
+  if (wakeReadingsCount >= 2) {
+    const avgWakeBorg = wakeEntries.reduce((s, c) => s + c.dailyWillBorg, 0) / wakeReadingsCount;
+    observedMorningRatio = Number(Math.max(0.3, Math.min(1.0, avgWakeBorg / 10)).toFixed(2));
+
+    // Also compare recent-day drain speed vs multi-day baseline drain speed on standard actions
+    let drainSpeedFactor = 1.0;
+    if (allStandardNormalizedDrops.length >= 4) {
+      const sortedDays = Array.from(earliestByDay.keys()).sort();
+      const latestDay = sortedDays[sortedDays.length - 1];
+      const allPos = allStandardNormalizedDrops.map((d) => Math.max(0.2, d.normDrop));
+      const baselineDrain = allPos.reduce((s, v) => s + v, 0) / allPos.length;
+      const latestDrops = allStandardNormalizedDrops
+        .filter((d) => d.dayKey === latestDay)
+        .map((d) => Math.max(0.2, d.normDrop));
+      if (latestDrops.length >= 2 && baselineDrain > 0.05) {
+        const recentDrain = latestDrops.reduce((s, v) => s + v, 0) / latestDrops.length;
+        drainSpeedFactor = Math.max(0.55, Math.min(1.15, baselineDrain / recentDrain));
+      }
+    }
+
+    autoMorningCapRatio = Number(Math.max(0.3, Math.min(1.0, observedMorningRatio * drainSpeedFactor)).toFixed(2));
+    suggestedPatch.morningCapMode = 'auto_db';
+    suggestedPatch.autoMorningCapRatio = autoMorningCapRatio;
+    findingsRu.push(
+      `Авто-потолок утра (${wakeReadingsCount} дн. в базе): ср. старт ${(observedMorningRatio * 10).toFixed(1)}/10 → эффективный утренний бак ${Math.round(autoMorningCapRatio * 100)}% без ручных констант.`
+    );
+  }
+
   const confidence: PhysicsCalibrationResult['confidence'] =
     totalPairs === 0 ? 'none' : totalPairs < 6 ? 'early' : 'ready';
 
   return {
     totalPairs,
     practicePairs: practiceWillDrops.length,
+    workPairs: workPairsCount,
+    standardActionPairs: allStandardNormalizedDrops.length,
     restPairs: restCravingDrops.length,
     youtubePairs: youtubeCravingSpikes.length,
+    wakeReadingsCount,
+    estimatedFullTankHours,
+    observedMorningRatio,
+    autoMorningCapRatio,
     confidence,
     suggestedPatch,
     findingsRu,

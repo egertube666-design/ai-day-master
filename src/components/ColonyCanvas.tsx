@@ -5,6 +5,8 @@ interface ColonyCanvasProps {
   state: SimState;
   goalHours: number;
   activeModelName: string;
+  customClockLabel?: string;
+  customBannerLabel?: string;
 }
 
 interface StationCoord {
@@ -96,15 +98,25 @@ function getStationCenter(stationId: StationCoord['id']): { x: number; y: number
   return { x: st.x + st.w * 0.5, y: st.y + st.h * 0.54 };
 }
 
-export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({ state, goalHours, activeModelName }) => {
+export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({
+  state,
+  goalHours,
+  activeModelName,
+  customClockLabel,
+  customBannerLabel,
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef(state);
   const goalRef = useRef(goalHours);
   const modelNameRef = useRef(activeModelName);
+  const clockLabelRef = useRef(customClockLabel);
+  const bannerLabelRef = useRef(customBannerLabel);
 
   stateRef.current = state;
   goalRef.current = goalHours;
   modelNameRef.current = activeModelName;
+  clockLabelRef.current = customClockLabel;
+  bannerLabelRef.current = customBannerLabel;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -335,11 +347,13 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({ state, goalHours, ac
       }
 
       // 6. Floating action label + skill bar above pawn
-      const bannerText = isMentalBreak
-        ? `СРЫВ (${s.breakType}): ${s.breakType === 'EXTREME' ? 'Истощение' : 'YouTube binge'}`
-        : isPulseActive
-          ? `Шар 10с/20с · Свежесть ${Math.round(s.pulseFreshness * 100)}%`
-          : activeMeta.labelRu;
+      const bannerText = bannerLabelRef.current
+        ? bannerLabelRef.current
+        : isMentalBreak
+          ? `СРЫВ (${s.breakType}): ${s.breakType === 'EXTREME' ? 'Истощение' : 'YouTube binge'}`
+          : isPulseActive
+            ? `Шар 10с/20с · Свежесть ${Math.round(s.pulseFreshness * 100)}%`
+            : activeMeta.labelRu;
 
       ctx.font = '600 11px "IBM Plex Sans", sans-serif';
       const tw = ctx.measureText(bannerText).width;
@@ -357,10 +371,11 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({ state, goalHours, ac
       ctx.fillStyle = isMentalBreak ? '#FEE2E2' : '#F8FAFC';
       ctx.fillText(bannerText, bx + 8, by + 13.5);
 
-      // 7. Top-left minimal HUD overlay: Clock + Day + Practice Lv.1->20
+      // 7. Top-left minimal HUD overlay: Clock + Day/Date + Practice Lv.1->20
       const hh = String(Math.floor((s.tickInDay / TICKS_PER_DAY) * 24)).padStart(2, '0');
       const mm = String((s.tickInDay % 4) * 15).padStart(2, '0');
       const practiceLv = Math.min(20, Math.max(1, Math.floor(1 + (s.totalPracticeHours / goalRef.current) * 19)));
+      const clockText = clockLabelRef.current ?? `День ${s.day} · ${hh}:${mm}`;
 
       ctx.fillStyle = 'rgba(11, 15, 23, 0.82)';
       ctx.fillRect(0, 0, width, 28);
@@ -372,12 +387,13 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({ state, goalHours, ac
 
       ctx.fillStyle = '#E2E8F0';
       ctx.font = '600 11px "JetBrains Mono", monospace';
-      ctx.fillText(`День ${s.day} · ${hh}:${mm}`, 12, 18);
+      ctx.fillText(clockText, 12, 18);
+      const clockWidth = ctx.measureText(clockText).width;
 
       ctx.fillStyle = '#38BDF8';
       ctx.fillText(
         `Практика Lv.${practiceLv} · ${s.totalPracticeHours.toFixed(1)} / ${goalRef.current} ч`,
-        142,
+        Math.max(142, Math.round(clockWidth + 28)),
         18
       );
 
@@ -386,14 +402,14 @@ export const ColonyCanvas: React.FC<ColonyCanvasProps> = ({ state, goalHours, ac
       ctx.fillText(modelNameRef.current, width - 12, 18);
       ctx.textAlign = 'left';
 
-      // CNS Coma alert bar along bottom if active
+      // CNS Coma alert bar along bottom if active in virtual simulation
       if (s.cnsComa) {
         ctx.fillStyle = 'rgba(127, 29, 29, 0.9)';
         ctx.fillRect(0, height - 24, width, 24);
         ctx.fillStyle = '#FCA5A5';
         ctx.font = '600 11px "IBM Plex Sans", sans-serif';
         ctx.fillText(
-          `КОМА ЦНС: месячный резерв ${s.macroWill.toFixed(0)}% (утренний бак урезан до 28%, выход при ≥45%)`,
+          `Истощение резерва ЦНС в симуляции: ${s.macroWill.toFixed(0)}% (выход при ≥45%)`,
           12,
           height - 8
         );

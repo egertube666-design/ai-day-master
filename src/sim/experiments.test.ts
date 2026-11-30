@@ -297,3 +297,110 @@ test('Closed-loop calibratePhysicsFromCheckins derives real willpower cap and fi
   assert.equal(res.findingsRu.length, 2);
 });
 
+test('Everyday standard-work check-ins calibrate tank capacity and multi-day database computes autoMorningCapRatio', () => {
+  const res = calibratePhysicsFromCheckins(
+    [
+      // Day 1: woke with subjective 8.0/10, worked 2 consecutive 15-min slots
+      {
+        id: 'w1',
+        sessionId: 'sess_day1',
+        questId: 'quest_ai_copilot_live',
+        timestamp: '2026-11-28T13:00:00.000Z',
+        elapsedMinutes: 0,
+        actualActionId: ActionId.WORK_DEEP,
+        aiRecommendedActionId: ActionId.WORK_DEEP,
+        followedAi: true,
+        energyBorg: 7.5,
+        dailyWillBorg: 8.0,
+        macroWillKnown: false,
+        macroWillBorg: null,
+        moodBorg: 5.5,
+        resistanceBorg: 2.5,
+        cravingBorg: 2.0,
+        burnIntensityBorg: 2.5,
+        workDoneTodayHours: 0,
+        practiceDoneTodayHours: 0,
+        note: '',
+      },
+      {
+        id: 'w2',
+        sessionId: 'sess_day1',
+        questId: 'quest_ai_copilot_live',
+        timestamp: '2026-11-28T13:15:00.000Z',
+        elapsedMinutes: 15,
+        actualActionId: ActionId.WORK_DEEP,
+        aiRecommendedActionId: ActionId.WORK_DEEP,
+        followedAi: true,
+        energyBorg: 7.0,
+        dailyWillBorg: 7.0, // -1.0 drop on WORK_DEEP
+        macroWillKnown: false,
+        macroWillBorg: null,
+        moodBorg: 5.0,
+        resistanceBorg: 3.5,
+        cravingBorg: 2.5,
+        burnIntensityBorg: 3.5,
+        workDoneTodayHours: 0.25,
+        practiceDoneTodayHours: 0,
+        note: '',
+      },
+      // Day 2: woke with subjective 6.0/10, worked 2 consecutive 15-min slots
+      {
+        id: 'w3',
+        sessionId: 'sess_day2',
+        questId: 'quest_ai_copilot_live',
+        timestamp: '2026-11-29T13:30:00.000Z',
+        elapsedMinutes: 0,
+        actualActionId: ActionId.WORK_SHALLOW,
+        aiRecommendedActionId: ActionId.WORK_SHALLOW,
+        followedAi: true,
+        energyBorg: 6.5,
+        dailyWillBorg: 6.0,
+        macroWillKnown: false,
+        macroWillBorg: null,
+        moodBorg: 5.0,
+        resistanceBorg: 3.0,
+        cravingBorg: 3.0,
+        burnIntensityBorg: 3.0,
+        workDoneTodayHours: 0,
+        practiceDoneTodayHours: 0,
+        note: '',
+      },
+      {
+        id: 'w4',
+        sessionId: 'sess_day2',
+        questId: 'quest_ai_copilot_live',
+        timestamp: '2026-11-29T13:45:00.000Z',
+        elapsedMinutes: 15,
+        actualActionId: ActionId.WORK_SHALLOW,
+        aiRecommendedActionId: ActionId.WORK_SHALLOW,
+        followedAi: true,
+        energyBorg: 6.0,
+        dailyWillBorg: 5.5, // -0.5 drop on WORK_SHALLOW
+        macroWillKnown: false,
+        macroWillBorg: null,
+        moodBorg: 5.0,
+        resistanceBorg: 3.5,
+        cravingBorg: 3.0,
+        burnIntensityBorg: 3.5,
+        workDoneTodayHours: 0.25,
+        practiceDoneTodayHours: 0,
+        note: '',
+      },
+    ],
+    38,
+    22
+  );
+
+  assert.equal(res.practicePairs, 0);
+  assert.equal(res.workPairs, 2);
+  assert.equal(res.standardActionPairs, 2);
+  assert.equal(res.wakeReadingsCount, 2);
+  assert.ok(res.estimatedFullTankHours !== null && res.estimatedFullTankHours > 1.5);
+  assert.ok(res.suggestedPatch.baseWillpowerCap !== undefined, 'Must calibrate baseWillpowerCap from standard work alone');
+  assert.equal(res.suggestedPatch.morningCapMode, 'auto_db');
+  // Mean morning Borg across Day 1 (8.0) and Day 2 (6.0) = 7.0 -> 0.70 observedMorningRatio
+  assert.equal(res.observedMorningRatio, 0.7);
+  assert.ok(res.autoMorningCapRatio >= 0.5 && res.autoMorningCapRatio <= 0.85);
+});
+
+

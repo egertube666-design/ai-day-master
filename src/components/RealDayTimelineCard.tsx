@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Calendar, ChevronLeft, ChevronRight, Download, Eraser, Moon, Save } from 'lucide-react';
+import { Calendar, ChevronLeft, ChevronRight, Download, Eraser, Moon, Save, Sparkles } from 'lucide-react';
 import { ACTION_META, ActionId, NUM_ACTIONS, TICKS_PER_DAY } from '../sim/types';
 import {
   BorgPointInput,
+  findMissedSlotIndices,
   hmToSlotIndex,
   RealDayIndexRow,
   RealDayRecord,
@@ -19,6 +20,7 @@ interface RealDayTimelineCardProps {
   rollingHistory: RollingRealHistorySummary;
   wakeTimeHm: string;
   avgSleepHours: number;
+  recommendedActionId?: ActionId;
   defaultBorg: BorgPointInput;
   onSelectDate: (dateKey: string) => Promise<void> | void;
   onSaveBatchSlots: (params: {
@@ -34,7 +36,12 @@ interface RealDayTimelineCardProps {
   onSaveDayMeta: (dateKey: string, patch: { wakeTimeHm?: string; dayNote?: string }) => Promise<void>;
 }
 
-const HOUR_TICKS = [0, 12, 24, 36, 48, 60, 72, 84];
+const QUARTER_DAY_ROWS = [
+  { title: 'Ночь · 00:00 – 06:00', offset: 0, endHm: '06:00' },
+  { title: 'Утро · 06:00 – 12:00', offset: 24, endHm: '12:00' },
+  { title: 'День · 12:00 – 18:00', offset: 48, endHm: '18:00' },
+  { title: 'Вечер · 18:00 – 24:00', offset: 72, endHm: '24:00' },
+] as const;
 
 function buildRange(a: number, b: number): number[] {
   const lo = Math.max(0, Math.min(a, b));
@@ -44,6 +51,10 @@ function buildRange(a: number, b: number): number[] {
   return out;
 }
 
+function mergeUniqueSorted(a: number[], b: number[]): number[] {
+  return Array.from(new Set([...a, ...b])).sort((x, y) => x - y);
+}
+
 export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
   todayDateKey,
   selectedDay,
@@ -51,6 +62,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
   rollingHistory,
   wakeTimeHm,
   avgSleepHours,
+  recommendedActionId,
   defaultBorg,
   onSelectDate,
   onSaveBatchSlots,
@@ -60,7 +72,11 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
   const [selectedSlots, setSelectedSlots] = useState<number[]>([]);
   const [anchorSlot, setAnchorSlot] = useState<number | null>(null);
   const [dragOrigin, setDragOrigin] = useState<number | null>(null);
-  const [batchActionId, setBatchActionId] = useState<ActionId>(ActionId.PULSE_WORK);
+  const [dragBaseSelection, setDragBaseSelection] = useState<number[]>([]);
+  const [batchActionId, setBatchActionId] = useState<ActionId>(
+    recommendedActionId ?? ActionId.PULSE_WORK
+  );
+  const [instantStampOnActionClick, setInstantStampOnActionClick] = useState<boolean>(false);
   const [includeBorg, setIncludeBorg] = useState<boolean>(false);
   const [startBorg, setStartBorg] = useState<BorgPointInput>(defaultBorg);
   const [endBorg, setEndBorg] = useState<BorgPointInput>(defaultBorg);
@@ -76,9 +92,16 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
 
   useEffect(() => {
     if (dragOrigin === null) return;
-    const stopDrag = () => setDragOrigin(null);
+    const stopDrag = () => {
+      setDragOrigin(null);
+      setDragBaseSelection([]);
+    };
     window.addEventListener('pointerup', stopDrag);
-    return () => window.removeEventListener('pointerup', stopDrag);
+    window.addEventListener('pointercancel', stopDrag);
+    return () => {
+      window.removeEventListener('pointerup', stopDrag);
+      window.removeEventListener('pointercancel', stopDrag);
+    };
   }, [dragOrigin]);
 
   const nowSlot = useMemo(() => {
@@ -87,11 +110,20 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
     return Math.max(0, Math.min(TICKS_PER_DAY - 1, Math.floor((now.getHours() * 60 + now.getMinutes()) / 15)));
   }, [selectedDay.dateKey, todayDateKey]);
 
-  const wakeSlot = useMemo(() => hmToSlotIndex(selectedDay.wakeTimeHm ?? wakeTimeHm), [selectedDay.wakeTimeHm, wakeTimeHm]);
+  const wakeSlot = useMemo(
+    () => hmToSlotIndex(selectedDay.wakeTimeHm ?? wakeTimeHm),
+    [selectedDay.wakeTimeHm, wakeTimeHm]
+  );
 
+  const missedSlotsList = useMemo(() => {
+    const upTo = selectedDay.dateKey === todayDateKey ? (nowSlot ?? TICKS_PER_DAY - 1) : TICKS_PER_DAY - 1;
+    return findMissedSlotIndices(selectedDay, selectedDay.wakeTimeHm ?? wakeTimeHm, upTo);
+  }, [selectedDay, todayDateKey, nowSlot, wakeTimeHm]);
+
+  const missedSet = useMemo(() => new Set(missedSlotsList), [missedSlotsList]);
   const selectedSet = useMemo(() => new Set(selectedSlots), [selectedSlots]);
 
-  const handleCellClick = (slot: number, shiftKey: boolean) => {
+  const handleCellToggle = (slot: number, shiftKey: boolean) => {
     if (shiftKey && anchorSlot !== null) {
       setSelectedSlots(buildRange(anchorSlot, slot));
       return;
@@ -99,9 +131,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
     setAnchorSlot(slot);
     setSelectedSlots((prev) => {
       if (prev.length === 1 && prev[0] === slot) return [];
-      if (prev.includes(slot) && prev.length > 1) {
-        return prev.filter((s) => s !== slot);
-      }
+      if (prev.includes(slot)) return prev.filter((s) => s !== slot);
       return [...prev, slot].sort((a, b) => a - b);
     });
   };
@@ -109,7 +139,6 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
   const handleQuickDuration = (slotsCount: number) => {
     let start = selectedSlots.length > 0 ? selectedSlots[0] : null;
     if (start === null) {
-      // Find first unlogged slot after wakeSlot, or last logged slot + 1
       let lastLogged = -1;
       for (let i = TICKS_PER_DAY - 1; i >= 0; i--) {
         if (selectedDay.slots[i]) {
@@ -128,6 +157,15 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
     const end = Math.min(TICKS_PER_DAY - 1, start + slotsCount - 1);
     setAnchorSlot(start);
     setSelectedSlots(buildRange(start, end));
+  };
+
+  const handleSelectAllMissed = () => {
+    if (missedSlotsList.length === 0) {
+      handleSelectGapToNow();
+      return;
+    }
+    setAnchorSlot(missedSlotsList[0]);
+    setSelectedSlots(missedSlotsList);
   };
 
   const handleSelectGapToNow = () => {
@@ -163,10 +201,9 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
           endBorg: null,
         });
         setStatusMsg(
-          `Записан монолитный сон ${(morningSlots.length * 0.25).toFixed(2)} ч (${slotRangeToLabel(morningSlots)}) в data/real_days/${selectedDay.dateKey}.json`
+          `Записан монолитный сон ${(morningSlots.length * 0.25).toFixed(2)} ч (${slotRangeToLabel(morningSlots)}) → data/real_days/${selectedDay.dateKey}.json`
         );
       } else {
-        // Cross-midnight sleep: evening slots on previous calendar day + morning slots on selectedDay
         const morningSlots = wSlot > 0 ? buildRange(0, wSlot - 1) : [];
         const prevEveningCount = totalSleepSlots - morningSlots.length;
         const prevDateKey = shiftDateKey(selectedDay.dateKey, -1);
@@ -199,7 +236,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
     }
   };
 
-  const handleApplyBatch = async () => {
+  const applySlotsWithAction = async (actionToWrite: ActionId) => {
     if (selectedSlots.length === 0) return;
     setBusy(true);
     setStatusMsg(null);
@@ -207,7 +244,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
       await onSaveBatchSlots({
         dateKey: selectedDay.dateKey,
         slotIndices: selectedSlots,
-        actionId: batchActionId,
+        actionId: actionToWrite,
         wakeTimeHm,
         dayNote: dayNoteDraft,
         startBorg: includeBorg ? startBorg : null,
@@ -215,11 +252,18 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
       });
       const hours = (selectedSlots.length * 0.25).toFixed(2);
       setStatusMsg(
-        `Сохранено ${selectedSlots.length} слотов (${hours} ч · ${ACTION_META[batchActionId].shortRu}) → data/real_days/${selectedDay.dateKey}.json`
+        `Сохранено ${selectedSlots.length} сл. (${hours} ч · ${ACTION_META[actionToWrite].shortRu}) → data/real_days/${selectedDay.dateKey}.json`
       );
       setSelectedSlots([]);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleActionButtonClick = (act: ActionId) => {
+    setBatchActionId(act);
+    if (instantStampOnActionClick && selectedSlots.length > 0 && !busy) {
+      void applySlotsWithAction(act);
     }
   };
 
@@ -252,25 +296,23 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
 
   return (
     <section
-      aria-label="Хроника реального дня и статистика по дням"
+      aria-label="Хроника реального дня и быстрая разметка пропущенных слотов"
       className="bg-[#131A26] border border-[#232E42] rounded-lg p-5 space-y-4"
     >
-      {/* Header + Date Switcher + Git-Tracked File Badge */}
+      {/* Header + Date Switcher */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#1E293B]">
         <div className="space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-[#94A3B8]">
             <h2 className="text-base font-bold text-[#F8FAFC]">
-              Хроника реального дня (96 × 15 мин · запись задним числом)
+              Хроника дня (96 × 15 мин · зажми ЛКМ и выдели слоты)
             </h2>
-            <span
-              className="px-2 py-0.5 text-[11px] font-mono rounded bg-[#0B0F17] border border-[#1E293B] text-[#6EE7B7]"
-              data-testid="real-day-git-path"
-            >
-              data/real_days/{selectedDay.dateKey}.json · в Git
+            <span aria-hidden="true">·</span>
+            <span className="font-mono text-[#6EE7B7]" data-testid="real-day-git-path">
+              data/real_days/{selectedDay.dateKey}.json
             </span>
           </div>
           <p className="text-xs text-[#94A3B8]">
-            Выделяй сразу несколько 15-минутных блоков мышкой (тяни или Shift+клик), если заполняешь день задним числом. Все файлы лежат вне .gitignore и пушатся в репозиторий.
+            Зажми левую кнопку мыши и протяни по пропущенным блокам (или нажми «Все пропущенные»), затем выбери действие ниже — оно сразу запишется для всех выделенных ячеек.
           </p>
         </div>
 
@@ -309,7 +351,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
           <button
             type="button"
             onClick={() => onSelectDate(yesterdayKey)}
-            className={`px-2.5 py-1.5 text-xs rounded-md transition-colors cursor-pointer ${
+            className={`px-2.5 py-1.5 text-xs rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               selectedDay.dateKey === yesterdayKey
                 ? 'bg-[#1E293B] text-white ring-1 ring-[#38BDF8]'
                 : 'bg-[#0B0F17] text-[#94A3B8] hover:text-white'
@@ -320,7 +362,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
           <button
             type="button"
             onClick={() => onSelectDate(todayDateKey)}
-            className={`px-2.5 py-1.5 text-xs rounded-md transition-colors cursor-pointer ${
+            className={`px-2.5 py-1.5 text-xs rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               selectedDay.dateKey === todayDateKey
                 ? 'bg-[#1E293B] text-white ring-1 ring-[#38BDF8]'
                 : 'bg-[#0B0F17] text-[#94A3B8] hover:text-white'
@@ -331,22 +373,30 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
         </div>
       </div>
 
-      {/* Quick Retroactive Range Helpers */}
+      {/* Quick Missed-Slot & Range Helpers */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             disabled={busy}
             onClick={handleStampSleepUntilWake}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1E1B4B] border border-[#6366F1]/60 text-[#E0E7FF] hover:bg-[#312E81] transition-colors cursor-pointer disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#1E1B4B] border border-[#6366F1]/60 text-[#E0E7FF] hover:bg-[#312E81] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
           >
             <Moon className="w-3.5 h-3.5 text-[#818CF8]" />
             Сон до подъёма ({wakeTimeHm})
           </button>
           <button
             type="button"
+            onClick={handleSelectAllMissed}
+            data-testid="select-all-missed-btn"
+            className="px-3 py-1.5 rounded-md bg-[#172234] border border-[#38BDF8]/50 text-[#E2E8F0] hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0 cursor-pointer font-medium"
+          >
+            Все пропущенные ({missedSlotsList.length})
+          </button>
+          <button
+            type="button"
             onClick={handleSelectGapToNow}
-            className="px-2.5 py-1.5 rounded-md bg-[#1E293B] text-[#E2E8F0] hover:bg-[#334155] transition-colors cursor-pointer"
+            className="px-2.5 py-1.5 rounded-md bg-[#1E293B] text-[#E2E8F0] hover:bg-[#334155] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             Пробел до сейчас
           </button>
@@ -360,7 +410,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
               key={b.label}
               type="button"
               onClick={() => handleQuickDuration(b.slots)}
-              className="px-2.5 py-1.5 font-mono rounded-md bg-[#0B0F17] border border-[#232E42] text-[#CBD5E1] hover:text-white hover:border-[#38BDF8] transition-colors cursor-pointer"
+              className="px-2.5 py-1.5 font-mono rounded-md bg-[#0B0F17] border border-[#232E42] text-[#CBD5E1] hover:text-white hover:border-[#38BDF8] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {b.label}
             </button>
@@ -369,7 +419,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
             <button
               type="button"
               onClick={() => setSelectedSlots([])}
-              className="px-2 py-1.5 text-[#94A3B8] hover:text-white cursor-pointer"
+              className="px-2 py-1.5 text-[#94A3B8] hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
             >
               Сбросить ({selectedSlots.length})
             </button>
@@ -383,81 +433,147 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
         </div>
       </div>
 
-      {/* 96-Slot Interactive 15-Minute Timeline Grid (2 rows of 48 slots: 00:00–12:00 and 12:00–24:00) */}
-      <div className="space-y-2 select-none" data-testid="real-day-96-grid">
-        {[
-          { title: '00:00 – 12:00', offset: 0 },
-          { title: '12:00 – 24:00', offset: 48 },
-        ].map((half) => (
-          <div key={half.offset} className="space-y-1">
-            <div className="flex justify-between text-[10px] font-mono text-[#64748B] px-0.5">
-              {HOUR_TICKS.filter((t) => t >= half.offset && t < half.offset + 48).map((t) => (
-                <span key={t}>{slotIndexToHm(t)}</span>
-              ))}
-              <span>{half.offset === 0 ? '12:00' : '24:00'}</span>
-            </div>
-            <div className="grid grid-cols-24 sm:grid-cols-48 gap-[2px] bg-[#0B0F17] p-1.5 rounded-md border border-[#1E293B]">
-              {Array.from({ length: 48 }, (_, k) => {
-                const slot = half.offset + k;
-                const entry = selectedDay.slots[slot] ?? null;
-                const isSel = selectedSet.has(slot);
-                const isNow = nowSlot === slot;
-                const isWake = wakeSlot === slot;
-                const meta = entry ? ACTION_META[entry.actionId] : null;
-                const hm = slotIndexToHm(slot);
+      {/* 4 Readable 6-Hour Rows (24 wide 15-min blocks per row -> easy LMB drag-select!) */}
+      <div className="space-y-2.5 select-none touch-none" data-testid="real-day-96-grid">
+        {QUARTER_DAY_ROWS.map((row) => {
+          const hourMarkers = Array.from({ length: 6 }, (_, h) => row.offset + h * 4);
+          return (
+            <div key={row.offset} className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-[#64748B] px-1">
+                <span className="font-sans text-[11px] font-medium text-[#94A3B8]">{row.title}</span>
+                <div className="hidden sm:flex items-center gap-6">
+                  {hourMarkers.map((t) => (
+                    <span key={t}>{slotIndexToHm(t)}</span>
+                  ))}
+                  <span>{row.endHm}</span>
+                </div>
+              </div>
 
-                return (
-                  <button
-                    key={slot}
-                    type="button"
-                    aria-label={`Слот ${hm} ${meta ? meta.shortRu : 'пусто'}`}
-                    title={`${hm} — ${meta ? `${meta.labelRu}${entry?.dailyWillBorg !== null && entry?.dailyWillBorg !== undefined ? ` (бак ${entry.dailyWillBorg})` : ''}` : 'не заполнено'}`}
-                    onPointerDown={(e) => {
-                      if (e.shiftKey && anchorSlot !== null) {
-                        setSelectedSlots(buildRange(anchorSlot, slot));
-                        return;
-                      }
-                      setDragOrigin(slot);
-                      setAnchorSlot(slot);
-                      setSelectedSlots((prev) =>
-                        prev.length === 1 && prev[0] === slot ? [] : [slot]
-                      );
-                    }}
-                    onPointerEnter={() => {
-                      if (dragOrigin !== null) {
-                        setSelectedSlots(buildRange(dragOrigin, slot));
-                      }
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
+              <div className="grid grid-cols-12 sm:grid-cols-24 gap-[3px] bg-[#0B0F17] p-1.5 rounded-md border border-[#1E293B]">
+                {Array.from({ length: 24 }, (_, k) => {
+                  const slot = row.offset + k;
+                  const entry = selectedDay.slots[slot] ?? null;
+                  const isSel = selectedSet.has(slot);
+                  const isNow = nowSlot === slot;
+                  const isWake = wakeSlot === slot;
+                  const isMissed = !entry && missedSet.has(slot);
+                  const meta = entry ? ACTION_META[entry.actionId] : null;
+                  const hm = slotIndexToHm(slot);
+                  const isHourStart = slot % 4 === 0;
+
+                  return (
+                    <button
+                      key={slot}
+                      type="button"
+                      aria-label={`Слот ${hm} ${meta ? meta.shortRu : isMissed ? 'пропущено' : 'пусто'}`}
+                      title={`${hm} — ${
+                        meta
+                          ? `${meta.labelRu}${
+                              entry?.dailyWillBorg !== null && entry?.dailyWillBorg !== undefined
+                                ? ` · бак ${entry.dailyWillBorg}/10`
+                                : ''
+                            }`
+                          : isMissed
+                            ? 'Пропущенный слот (зажми ЛКМ и выдели)'
+                            : 'Не заполнено'
+                      }`}
+                      onPointerDown={(e) => {
+                        if (e.button !== 0) return;
                         e.preventDefault();
-                        handleCellClick(slot, e.shiftKey);
-                      }
-                    }}
-                    style={{
-                      backgroundColor: meta ? meta.color : '#161F2E',
-                      opacity: isSel ? 1 : meta ? 0.88 : 0.65,
-                    }}
-                    className={`h-6 rounded-[2px] transition-transform cursor-pointer relative ${
-                      isSel
-                        ? 'ring-2 ring-white z-10 scale-y-110'
-                        : isNow
-                          ? 'ring-1 ring-[#38BDF8]'
-                          : isWake
-                            ? 'ring-1 ring-[#FBBF24]'
-                            : 'hover:opacity-100'
-                    }`}
-                  />
-                );
-              })}
+                        if (e.shiftKey && anchorSlot !== null) {
+                          setSelectedSlots(buildRange(anchorSlot, slot));
+                          return;
+                        }
+                        const additive = e.ctrlKey || e.metaKey;
+                        const base = additive ? selectedSlots : [];
+                        setDragBaseSelection(base);
+                        setDragOrigin(slot);
+                        setAnchorSlot(slot);
+                        if (!additive && selectedSlots.length === 1 && selectedSlots[0] === slot) {
+                          setSelectedSlots([]);
+                        } else {
+                          setSelectedSlots(mergeUniqueSorted(base, [slot]));
+                        }
+                      }}
+                      onPointerEnter={() => {
+                        if (dragOrigin !== null) {
+                          const dragged = buildRange(dragOrigin, slot);
+                          setSelectedSlots(mergeUniqueSorted(dragBaseSelection, dragged));
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleCellToggle(slot, e.shiftKey);
+                        }
+                      }}
+                      style={{
+                        backgroundColor: meta ? meta.color : isMissed ? '#1A2438' : '#131B2A',
+                        opacity: isSel ? 1 : meta ? 0.92 : isMissed ? 0.9 : 0.65,
+                      }}
+                      className={`h-7 rounded-[3px] transition-transform cursor-pointer relative flex items-end justify-center pb-0.5 ${
+                        isSel
+                          ? 'ring-2 ring-white z-10 scale-y-105'
+                          : isNow
+                            ? 'ring-1 ring-[#38BDF8]'
+                            : isWake
+                              ? 'ring-1 ring-[#FBBF24]'
+                              : isMissed
+                                ? 'border border-dashed border-[#38BDF8]/35 hover:border-[#38BDF8]'
+                                : 'hover:opacity-100'
+                      }`}
+                    >
+                      {isHourStart && (
+                        <span
+                          className={`text-[9px] font-mono tabular-nums leading-none pointer-events-none ${
+                            meta ? 'text-[#0B0F17] font-bold' : 'text-[#64748B]'
+                          }`}
+                        >
+                          {hm.slice(0, 2)}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
-      {/* Action Picker + Optional Start->End Borg Trajectory + Batch Save */}
+      {/* Action Choice Menu for Selected Slots + Optional Start->End Borg Trajectory */}
       <div className="bg-[#0E141F] border border-[#1E293B] rounded-md p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-medium text-[#CBD5E1]">
+            Что указать для выделенных слотов:
+          </span>
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-[#94A3B8] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={instantStampOnActionClick}
+              onChange={(e) => setInstantStampOnActionClick(e.target.checked)}
+              className="accent-[#38BDF8] cursor-pointer"
+            />
+            Записывать сразу в 1 клик по кнопке действия
+          </label>
+        </div>
+
         <div className="flex flex-wrap items-center gap-1.5">
+          {recommendedActionId !== undefined && (
+            <button
+              type="button"
+              onClick={() => handleActionButtonClick(recommendedActionId)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer font-semibold ${
+                batchActionId === recommendedActionId
+                  ? 'bg-[#38BDF8] text-[#0B0F17]'
+                  : 'bg-[#172234] border border-[#38BDF8]/60 text-[#38BDF8] hover:bg-[#1E293B]'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Совет Мастера: {ACTION_META[recommendedActionId].shortRu}
+            </button>
+          )}
+
           {Array.from({ length: NUM_ACTIONS }, (_, id) => {
             const act = id as ActionId;
             const m = ACTION_META[act];
@@ -466,8 +582,8 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
               <button
                 key={act}
                 type="button"
-                onClick={() => setBatchActionId(act)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-md transition-colors cursor-pointer ${
+                onClick={() => handleActionButtonClick(act)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   active
                     ? 'bg-[#1E293B] text-white font-semibold ring-1 ring-[#38BDF8]'
                     : 'bg-[#0B0F17] text-[#94A3B8] hover:text-[#E2E8F0]'
@@ -481,7 +597,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
         </div>
 
         {/* Optional Start->End Borg Interpolation for Retroactive Calibration */}
-        <div className="space-y-2 pt-1 border-t border-[#1E293B]">
+        <div className="space-y-2 pt-2 border-t border-[#1E293B]">
           <label className="inline-flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
             <input
               type="checkbox"
@@ -489,7 +605,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
               onChange={(e) => setIncludeBorg(e.target.checked)}
               className="accent-[#38BDF8] cursor-pointer"
             />
-            Указать ощущения в начале → конце блока (0–10, для авто-калибровки расхода воли задним числом)
+            Указать ощущения в начале → конце блока (0–10 от 100%, чтобы авто-калибровка посчитала расход бака)
           </label>
 
           {includeBorg && (
@@ -506,7 +622,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
                     {(
                       [
                         { key: 'energyBorg', label: 'Бодрость' },
-                        { key: 'dailyWillBorg', label: 'Малый бак' },
+                        { key: 'dailyWillBorg', label: 'Малый бак (0–10)' },
                         { key: 'burnBorg', label: 'Жжение' },
                         { key: 'moodBorg', label: 'Настроение' },
                       ] as const
@@ -524,7 +640,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
                             const num = Math.max(0, Math.min(10, Math.round(Number(e.target.value) * 2) / 2));
                             side.setVal({ ...side.val, [f.key]: Number.isFinite(num) ? num : 0 });
                           }}
-                          className="w-14 bg-[#131A26] border border-[#2A3B56] rounded px-1.5 py-0.5 text-right font-mono text-xs text-[#F8FAFC]"
+                          className="w-14 bg-[#131A26] border border-[#2A3B56] rounded px-1.5 py-0.5 text-right font-mono tabular-nums text-xs text-[#F8FAFC]"
                         />
                       </label>
                     ))}
@@ -543,14 +659,14 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
             aria-label="Заметка реального дня"
             value={dayNoteDraft}
             onChange={(e) => setDayNoteDraft(e.target.value)}
-            placeholder="Итог / заметка дня (например: «сдвинул подъём на 15:00, закрыл 3ч работы пульсом»)..."
+            placeholder="Итог / заметка дня (например: «проснулся на 6/10, 3ч работы пульсом без срыва»)..."
             className="flex-1 bg-[#0B0F17] border border-[#232E42] rounded-md px-3 py-1.5 text-xs text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none focus:border-[#38BDF8]"
           />
           <button
             type="button"
             disabled={busy}
             onClick={handleSaveNoteOnly}
-            className="px-3 py-1.5 text-xs font-medium rounded-md border border-[#2A3B56] text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] transition-colors cursor-pointer whitespace-nowrap"
+            className="px-3 py-1.5 text-xs font-medium rounded-md border border-[#2A3B56] text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             Сохранить заметку
           </button>
@@ -559,7 +675,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
               type="button"
               disabled={busy}
               onClick={handleClearSelected}
-              className="inline-flex items-center justify-center gap-1 px-3 py-1.5 text-xs font-medium rounded-md border border-[#7F1D1D] text-[#FCA5A5] hover:bg-[#7F1D1D]/30 transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center justify-center gap-1 px-3 py-1.5 text-xs font-medium rounded-md border border-[#7F1D1D] text-[#FCA5A5] hover:bg-[#7F1D1D]/30 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Eraser className="w-3.5 h-3.5" />
               Очистить
@@ -568,13 +684,13 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
           <button
             type="button"
             disabled={busy || selectedSlots.length === 0}
-            onClick={handleApplyBatch}
-            className="inline-flex items-center justify-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+            onClick={() => void applySlotsWithAction(batchActionId)}
+            className="inline-flex items-center justify-center gap-1.5 px-4 py-1.5 text-xs font-semibold rounded-md bg-[#38BDF8] text-[#0B0F17] hover:bg-[#7DD3FC] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
           >
             <Save className="w-3.5 h-3.5" />
             {selectedSlots.length > 0
-              ? `Записать ${selectedSlots.length} сл. (${(selectedSlots.length * 0.25).toFixed(2)} ч)`
-              : 'Выдели слоты выше'}
+              ? `Записать ${selectedSlots.length} сл. (${(selectedSlots.length * 0.25).toFixed(2)} ч · ${ACTION_META[batchActionId].shortRu})`
+              : 'Выдели слоты ЛКМ выше'}
           </button>
         </div>
 
@@ -585,7 +701,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
         )}
       </div>
 
-      {/* Selected Day Breakdown + Rolling 7-Day Real History (Fed into Live 206y PPO Advisor) */}
+      {/* Selected Day Breakdown */}
       <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-xs">
         {[
           { label: 'Сон за день', val: `${st.sleepHours.toFixed(2)} ч`, color: '#818CF8' },
@@ -643,7 +759,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
           <a
             href="/api/real-days/export"
             download="chronos-real-days-stats.json"
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[#2A3B56] text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border border-[#2A3B56] text-[#CBD5E1] hover:text-white hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
             Экспорт всех дней JSON
@@ -703,7 +819,7 @@ export const RealDayTimelineCard: React.FC<RealDayTimelineCardProps> = ({
           </div>
         ) : (
           <p className="text-xs text-[#94A3B8]">
-            Пока нет записанных реальных дней. Нажми «Сон до подъёма» или выдели слоты на шкале выше — первый файл сразу появится в <code className="font-mono text-[#CBD5E1]">data/real_days/</code>.
+            Пока нет записанных реальных дней. Нажми «Сон до подъёма» или зажми ЛКМ и выдели слоты выше — файл сразу появится в <code className="font-mono text-[#CBD5E1]">data/real_days/</code>.
           </p>
         )}
       </div>
